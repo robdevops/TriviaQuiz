@@ -96,7 +96,11 @@ type quiz struct {
 	Seq      int            `json:"seq"`    // the answers recorded so far, to break ties
 	Points   map[string]int `json:"points"` // by player
 	Right    map[string]int `json:"right"`  // questions right, by player
-	judging  bool           // the model is marking the open question's answers
+	// Until is when the watch ends: the latest End can move to, as the
+	// model's marking delays the reveals, plus watchSlack.
+	Until     time.Time `json:"until,omitempty"`
+	judging   bool      // the model is marking the open question's answers
+	judgeFrom time.Time // when it began to
 }
 
 // question is one question as played: its choices already shuffled.
@@ -223,6 +227,12 @@ func newServer(cfg config, clk clock, rnd *mrand.Rand, logger *log.Logger) (*ser
 			q.Right = map[string]int{}
 		}
 		s.quizzes[q.Chat] = q
+		if q.Preparing && len(q.Questions) > 0 && q.Waiting && len(q.Joined) >= minPlayers &&
+			q.End.Add(lateSlack).Sub(s.clock.Now())-settle < minTime { // it would start, but too late for even question 1
+			s.callOffLocked(q, restarted)
+			interrupted++
+			continue
+		}
 		if q.Preparing && len(q.Questions) > 0 { // more were being written: it plays those it has
 			s.toppedUpLocked(q)
 			waiting := q.Waiting

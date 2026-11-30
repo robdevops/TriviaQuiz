@@ -638,7 +638,7 @@ func TestQuiz(t *testing.T) {
 	}
 	w := *r.Meta.Watch
 	if w.ID == "" || !w.Replies || w.Pattern != "" || w.Tool != "quiz_answer" || w.Guard != "" ||
-		w.Until != began.Add(3*(20*time.Second+settle)+watchSlack).Format(time.RFC3339) {
+		w.Until != began.Add(3*(20*time.Second+settle)+judgeTimeout+watchSlack).Format(time.RFC3339) {
 		t.Errorf("watch %+v", w)
 	}
 	if intro := words(r); !strings.HasPrefix(intro, "🧠 **Quiz: australia** · 3 questions, 20s each.\n") || strings.Contains(intro, "Question 1") {
@@ -978,7 +978,7 @@ func TestCheck(t *testing.T) {
 	for _, tc := range []struct {
 		q, a string
 		want bool
-	}{{"Which city is home to the Chengdu panda base?", "Chengdu", true}, {"What did the Parisians call it?", "Paris", false}, {"Is it on?", "On", false}, {"In which year, 1969, did it land?", "1969", true}} {
+	}{{"Which city is home to the Chengdu panda base?", "Chengdu", true}, {"What did the Parisians call it?", "Paris", false}, {"Is it on?", "On", false}, {"In which year, 1969, did it land?", "1969", true}, {"Who recorded the 1965 single My Generation?", "The Who", false}, {"Which band recorded My Generation?", "Which", false}} {
 		if got := givesAway(tc.q, tc.a); got != tc.want {
 			t.Errorf("givesAway(%q, %q) = %v", tc.q, tc.a, got)
 		}
@@ -1074,8 +1074,14 @@ func TestMarking(t *testing.T) {
 		{"What type of machine typed letters before computers?", "writer", []string{"Typewriter"}, false},
 		{"Which company makes the iPhone?", "inc", []string{"Apple Inc"}, false},
 		{"Who painted the Mona Lisa?", "Leonardo", []string{"Leonardo da Vinci"}, false},
+		// A shortened form gets no slip: it may be all that tells two answers apart.
+		{"Which Bush was the 43rd president of the United States?", "George H", []string{"George W. Bush"}, false},
+		{"Which Bush was the 43rd president of the United States?", "George W", []string{"George W. Bush"}, true},
+		{"Which Bush was the 43rd president of the United States?", "GeorgeW", []string{"George W. Bush"}, true},
+		{"Which Bush was the 41st president of the United States?", "George W", []string{"George H. W. Bush"}, false},
+		{"Which beverage company is listed on Nasdaq under the ticker MNST?", "Monstr", []string{"Monster Beverage"}, false},
 	} {
-		if got := markText(tc.reply, withoutGiven(tc.q, tc.accepted)); got != tc.right {
+		if got := markGiven(tc.q, tc.reply, tc.accepted); got != tc.right {
 			t.Errorf("%q for %q to %q: %v", tc.reply, tc.accepted, tc.q, got)
 		}
 	}
@@ -1482,7 +1488,7 @@ func TestGap(t *testing.T) {
 	model.add(asJSON(capital, peak, planet))
 	began := clk.Now()
 	r := c.quiz("20s", from(clk, chat, alice))
-	if w := r.Meta.Watch; w.Until != began.Add(3*(20*time.Second+settle)+2*gapTime+watchSlack).Format(time.RFC3339) {
+	if w := r.Meta.Watch; w.Until != began.Add(3*(20*time.Second+settle)+2*gapTime+judgeTimeout+watchSlack).Format(time.RFC3339) {
 		t.Errorf("watch until %s", w.Until)
 	}
 	c.note()
@@ -1762,7 +1768,7 @@ func TestPrepareInLobby(t *testing.T) {
 	if !strings.HasPrefix(words(r), "🧠 **Quiz: space** · 3 questions, 20s each.\n👋 **React to this message") || r.Meta == nil || r.Meta.Watch == nil || !r.Meta.Watch.Reactions {
 		t.Fatalf("lobby intro %+v", r)
 	}
-	if want := began.Add(max(lobbyMax, prepMax) + 3*(20*time.Second+settle) + watchSlack).Format(time.RFC3339); r.Meta.Watch.Until != want {
+	if want := began.Add(max(lobbyMax, prepMax) + 3*(20*time.Second+settle) + 3*judgeTimeout + watchSlack).Format(time.RFC3339); r.Meta.Watch.Until != want {
 		t.Errorf("until %s, want %s", r.Meta.Watch.Until, want)
 	}
 	waitFor(t, "sampling request", func() bool { return len(model.sent()) == 1 })
@@ -2389,7 +2395,7 @@ func TestLobbyButtons(t *testing.T) {
 	}
 	// The watch covers the toggle's larger setting, after the lobby and a
 	// top-up of the questions.
-	if until := began.Add(lobbyMax + prepMax + 6*(20*time.Second+settle) + watchSlack).Format(time.RFC3339); r.Meta.Watch.Until != until {
+	if until := began.Add(lobbyMax + prepMax + 6*(20*time.Second+settle) + 6*judgeTimeout + watchSlack).Format(time.RFC3339); r.Meta.Watch.Until != until {
 		t.Errorf("until %s, want %s", r.Meta.Watch.Until, until)
 	}
 	got := words(r)
@@ -2816,6 +2822,39 @@ func TestRestartWhileToppingUp(t *testing.T) {
 			t.Errorf("after a restart %+v", o)
 		}
 	}
+	c.close()
+
+	// Down past the end of its watch, it can't start: it is called off.
+	dir = t.TempDir()
+	model = &fakeModel{}
+	model.add(asJSON(capital, peak, planet))
+	c = connect(t, testServer(t, dir, clk, &logs), model)
+	c.initializeCaps(true, true, true, true)
+	c.quiz("3 20s", from(clk, chat, alice))
+	waitPrepared(t, c, chat)
+	id = quizID(t, c, chat)
+	c.press("ready:"+id, from(clk, chat, bob))
+	model.mu.Lock()
+	model.hang = true
+	model.mu.Unlock()
+	c.press("t1:"+id, from(clk, chat, alice))
+	waitFor(t, "the top-up's request", func() bool { return len(model.sent()) == 2 })
+	c.press("start:"+id, from(clk, chat, alice))
+	cursor = c.outbox("0").Cursor
+	c.close()
+
+	clk = &fakeClock{now: clk.Now().Add(time.Hour)}
+	c = connect(t, testServer(t, dir, clk, &logs), nil)
+	c.initializeCaps(false, true, true, true)
+	page = waitOps(t, c, cursor, 2)
+	if n := len(page.Ops); page.Ops[n-2].Text != restarted || page.Ops[n-1].Op != "unwatch" || strings.Contains(page.Ops[n-3].Text, "Question 1") {
+		t.Fatalf("after a long restart %+v", page.Ops)
+	}
+	c.s.mu.Lock()
+	if q := c.s.quizzes[chat]; q != nil {
+		t.Errorf("still open %+v", q)
+	}
+	c.s.mu.Unlock()
 }
 
 // A toggle doubles up to the game's limit; one opened at the limit stays

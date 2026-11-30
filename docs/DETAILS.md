@@ -167,9 +167,11 @@ add `"dms": true` to play in DMs too. The quiz needs:
 - `model`, to have the bot's model write the questions: one request per
   quiz, and at most 2 more when some questions come back unusable; and to
   mark text answers: one more request for each text question with an
-  answer the quiz didn't accept. A quiz of 10 questions makes at most 13,
-  so a `per_hour` of 30 allows two full quizzes an hour; over it, answers
-  keep the quiz's own marks. Keep
+  answer the quiz didn't accept. A quiz of 10 questions makes at most 13;
+  a lobby whose rounds are changed while it waits writes the extra
+  questions with up to 3 more requests each time (at most 16 for one
+  opened at 5 and changed to 10). So a `per_hour` of 30 allows about two
+  full quizzes an hour; over it, answers keep the quiz's own marks. Keep
   `max_tokens` at or above `QUIZ_MAX_TOKENS` (3000 by default); the bot caps
   each answer at it;
 - `post`, for each question, its answer (a reply to the question) and the
@@ -181,7 +183,7 @@ add `"dms": true` to play in DMs too. The quiz needs:
   they fit the default rate (20 a minute, bursts of 5);
 - `watch`, to read the replies, and the reactions that join a lobby. A quiz
   is at most 10 questions of 2 minutes, never over 30 minutes, and its
-  watch allows 15 more for a lobby, so the default `watch_max` of 1h is
+  watch allows 15 more for a lobby and up to 200s for the model's marking, so the default `watch_max` of 1h is
   enough.
 
 `"timeout": "90s"` gives the model time to write the quiz where there is no
@@ -347,7 +349,10 @@ The quiz adds:
   `replies: true`, no pattern, `tool: "quiz_answer"`, `reactions: true` in
   a group's lobby, `over: "That quiz is over. Start another with /quiz."`,
   until 10s past the latest the quiz can end (with a lobby, 15 minutes for
-  the lobby, during which the questions are written, then the quiz). Reactions come to
+  the lobby, during which the questions are written, then the quiz), plus
+  20s for each question the model may mark: the time a marking takes
+  moves the quiz's end later, as far as the watch allows, so the
+  questions after it keep their time. Reactions come to
   `quiz_answer` as `{reaction, removed}`. No answer's result asks the bot
   to react, as reactions take from the chat's post rate, and a post over it
   is lost.
@@ -389,4 +394,7 @@ The quiz adds:
   lobby is called off, with a post saying so, then an `unwatch`: the
   sampling conversation doesn't survive a restart, so it isn't resumed.
   A lobby that was writing more after a change of its rounds keeps those
-  it has, shows that number, and starts at once if ▶️ was waiting for them.
+  it has, shows that number, and starts at once if ▶️ was waiting for them,
+  unless the quiz was down so long that too little of its watch is left
+  for question 1: then it is called off, as one whose questions were
+  being written.

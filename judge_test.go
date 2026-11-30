@@ -305,3 +305,39 @@ func revealIn(ops []outboxOp) string {
 	}
 	return strings.Join(found, " | ")
 }
+
+// The time the model takes to mark moves the quiz's end later, within its
+// watch, so a question after one it marked for its full 20 seconds still
+// gets its full time.
+func TestJudgingKeepsTime(t *testing.T) {
+	clk, c, model, _ := begin(t)
+	model.add(asJSON(peak, landing))
+	r := c.quiz("2 20s", from(clk, chat, alice))
+	began := clk.Now()
+	if want := began.Add(2*(20*time.Second+settle) + c.s.gap + 2*judgeTimeout + watchSlack).Format(time.RFC3339); r.Meta.Watch.Until != want {
+		t.Errorf("watch until %s, want %s", r.Meta.Watch.Until, want)
+	}
+	c.note()
+	page := c.outbox("0")
+	clk.Advance(5 * time.Second)
+	c.reply("Chomolungma", from(clk, chat, bob))
+	gate := make(chan struct{})
+	model.mu.Lock()
+	model.gate = gate
+	model.mu.Unlock()
+	model.add(`{"answers":[{"id":1,"right":true}]}`)
+	clk.Advance(15*time.Second + settle)
+	waitFor(t, "a marking request", func() bool { return len(model.sent()) == 2 })
+	clk.Advance(judgeTimeout) // the model takes all its time
+	close(gate)
+	page = waitOps(t, c, page.Cursor, 2) // ⏰ and the answer
+	c.s.mu.Lock()
+	q := c.s.quizzes[chat]
+	if q == nil || q.Current != 1 || q.Deadline.Sub(q.Opened) != 20*time.Second {
+		t.Errorf("question 2 %+v", q)
+	}
+	c.s.mu.Unlock()
+	if !strings.HasSuffix(page.Ops[1].Text, "Right: {u_bob} ⚡") {
+		t.Errorf("reveal %q", page.Ops[1].Text)
+	}
+}

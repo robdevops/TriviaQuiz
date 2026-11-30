@@ -295,10 +295,11 @@ func parseQuestions(reply string) ([]json.RawMessage, error) {
 
 // givesAway reports whether question names answer: its words, normalised,
 // as a run of whole words in the question's, a possessive counting as its
-// word. An answer of under 3 characters is too short to tell.
+// word. An answer of under 3 characters is too short to tell, as is one
+// that is a single word that only asks, such as who for The Who.
 func givesAway(question, answer string) bool {
 	a := normalize(answer)
-	if utf8.RuneCountInString(a) < 3 {
+	if utf8.RuneCountInString(a) < 3 || asking[a] {
 		return false
 	}
 	q := possessive.Replace(question) // "Tolstoy's" names Tolstoy

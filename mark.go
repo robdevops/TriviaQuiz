@@ -142,8 +142,29 @@ func init() {
 	}
 }
 
-// withoutGiven is accepted with, for each answer, its form without the
-// words the question already gives, so "Monster" is right for "Monster
+// markGiven reports whether reply is right for a text question: one of
+// its accepted answers, as markText reads them, or exactly (as one word or
+// two) one of their forms without the words the question gives. Those
+// forms get no slip: what is left is often only the part that tells one
+// answer from another, "George W" from "George H".
+func markGiven(question, reply string, accepted []string) bool {
+	if markText(reply, accepted) {
+		return true
+	}
+	got := strings.ReplaceAll(normalize(reply), " ", "")
+	if got == "" {
+		return false
+	}
+	for _, f := range withoutGiven(question, accepted) {
+		if strings.ReplaceAll(f, " ", "") == got {
+			return true
+		}
+	}
+	return false
+}
+
+// withoutGiven is, for each of accepted, its form without the words the
+// question already gives, normalised, so "Monster" is right for "Monster
 // Beverage" when the question asks which beverage company, and "clown"
 // for "clownfish" when it asks what type of fish. A word counts as given
 // with or without a plural s; a compound loses a given word at its start
@@ -156,7 +177,7 @@ func withoutGiven(question string, accepted []string) []string {
 		}
 	}
 	isGiven := func(w string) bool { return given[w] || given[strings.TrimSuffix(w, "s")] }
-	out := slices.Clone(accepted)
+	var out []string
 	add := func(form string) {
 		if utf8.RuneCountInString(strings.ReplaceAll(form, " ", "")) >= 3 && !slices.Contains(out, form) {
 			out = append(out, form)

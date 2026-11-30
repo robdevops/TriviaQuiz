@@ -291,6 +291,13 @@ func (s *server) start(ctx context.Context, c *addon.Context, topic string, n in
 		Opened: now, Deadline: now.Add(length),
 		Answers: map[string]answer{}, Points: map[string]int{}, Right: map[string]int{},
 	}
+	texts := 0
+	for _, qn := range qs {
+		if qn.Kind == "text" {
+			texts++
+		}
+	}
+	q.Until = q.End.Add(s.marking(texts) + watchSlack)
 	s.quizzes[c.Chat] = q
 	s.remember(c.Chat, qs, now)
 	if !c.Group { // a DM: its one player, so no question waits for the timer
@@ -322,12 +329,14 @@ func (s *server) openLobbyLocked(c *addon.Context, topic string, n int, length t
 		Answers: map[string]answer{}, Points: map[string]int{}, Right: map[string]int{},
 		Lobby: true, CallOff: now.Add(lobbyMax),
 	}
+	q.Until = q.End.Add(s.marking(n) + watchSlack)
 	if c.Buttons {
 		// The watch covers the toggle's larger setting, and a top-up of
 		// the questions begun as late as the lobby's end.
 		q.Buttons, q.BaseWant = true, n
 		mn := max(n, doubled(n, maxQuestions))
 		q.End = now.Add(lobbyMax + s.prep + time.Duration(mn)*(length+settle) + time.Duration(mn-1)*s.gap)
+		q.Until = q.End.Add(s.marking(mn) + watchSlack)
 	}
 	s.quizzes[c.Chat] = q
 	s.armLobby(q)
@@ -351,6 +360,12 @@ func (s *server) prepareLocked(q *quiz, n int) {
 	go s.prepare(pctx, s.prepGen, q.ID, q.Chat, q.Topic, n)
 }
 
+// marking is the time the watch keeps for the model to mark n text
+// questions, at most s.judgeIn each: the reveals it delays move End later.
+func (s *server) marking(n int) time.Duration {
+	return time.Duration(n) * s.judgeIn
+}
+
 // doubled is the toggle's second mode: twice v, up to most.
 func doubled[T int | time.Duration](v, most T) T {
 	return min(2*v, most)
@@ -363,7 +378,7 @@ func (s *server) opening(q *quiz) addon.Result {
 	r := addon.Result{
 		Content: addon.Text(introText(q)).Content,
 		Meta: &addon.ResultMeta{Watch: &addon.Watch{
-			ID: q.ID, Replies: true, Reactions: q.Lobby, Until: q.End.Add(watchSlack).Format(time.RFC3339), Tool: "quiz_answer", Over: "That quiz is over. Start another with /quiz.",
+			ID: q.ID, Replies: true, Reactions: q.Lobby, Until: q.Until.Format(time.RFC3339), Tool: "quiz_answer", Over: "That quiz is over. Start another with /quiz.",
 		}},
 	}
 	if q.Lobby && q.Buttons {
@@ -626,7 +641,7 @@ func (s *server) timeUp(chat, id string, current int) {
 		s.save()
 		return
 	}
-	q.judging = true
+	q.judging, q.judgeFrom = true, s.clock.Now()
 	base := s.life
 	if base == nil {
 		base = context.Background()
@@ -888,7 +903,7 @@ func (s *server) answer(c *addon.Context, msg string) addon.Result {
 		}
 		right = choice == qn.Answer
 	} else {
-		right = markText(msg, withoutGiven(qn.Q, qn.Answers))
+		right = markGiven(qn.Q, msg, qn.Answers)
 		if !right {
 			text = clamp(strings.TrimSpace(msg), maxJudged)
 		}
@@ -1415,6 +1430,17 @@ func (s *server) judge(ctx context.Context, cancel context.CancelFunc, chat, id 
 		return
 	}
 	q.judging = false
+	// The time spent marking moves the quiz's end later, as far as its
+	// watch allows, so the questions after keep their time.
+	if !q.Until.IsZero() {
+		end := q.End.Add(s.clock.Now().Sub(q.judgeFrom))
+		if last := q.Until.Add(-watchSlack); end.After(last) {
+			end = last
+		}
+		if end.After(q.End) {
+			q.End = end
+		}
+	}
 	if err != nil {
 		s.log.Printf("quiz %s question %d: marking failed, the code's marks stand: %v", q.ID, q.Current+1, errClass(err))
 	} else {
