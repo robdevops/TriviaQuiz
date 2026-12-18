@@ -8,7 +8,7 @@
 // a child process, calls its tools for /quiz and for each reply its watch
 // takes, answers its sampling requests with the bot's model, and reads its
 // outbox for the answers and results. Stdout carries nothing but the
-// protocol. It keeps its state and its own log in QUIZ_STATE_DIR; the log
+// protocol. It keeps its state in QUIZ_STATE_DIR and sends logs to signalbot; the log
 // never holds a question, an answer, a topic, a name or message text.
 //
 // Every setting is a QUIZ_ variable, which signalbot passes to an addon
@@ -17,19 +17,16 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
-	"log"
+	"io"
 	"math/rand/v2"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"runtime/debug"
 	"syscall"
 )
-
-// maxLog is the size past which the log is moved aside at start, keeping
-// one old log.
-const maxLog = 4 << 20
 
 func main() { os.Exit(run()) }
 
@@ -43,50 +40,32 @@ func run() int {
 		err = checkDir(cfg.StateDir)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "quiz: %v\n", err)
+		protocolLog(stdout, "error", fmt.Sprintf("can't start: %v", err))
 		return 1
 	}
 	debug.SetMemoryLimit(cfg.MemLimit)
-	logger, closeLog, err := openLog(cfg.StateDir)
+	s, err := newServer(cfg, realClock{}, rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())), nil)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "quiz: %v\n", err)
-		return 1
-	}
-	defer closeLog()
-	s, err := newServer(cfg, realClock{}, rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())), logger)
-	if err != nil {
-		logger.Printf("can't start: %v", err)
-		fmt.Fprintf(os.Stderr, "quiz: %v\n", err)
+		protocolLog(stdout, "error", fmt.Sprintf("can't start: %v", err))
 		return 1
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
-	done := make(chan error, 1)
-	go func() { done <- s.serve(ctx, os.Stdin, stdout) }()
-	select {
-	case err = <-done:
-	case <-ctx.Done():
-	}
+	err = s.serve(ctx, os.Stdin, stdout)
 	s.save()
-	if err != nil {
-		logger.Printf("stopped: %v", err)
+	if err != nil && !errors.Is(err, context.Canceled) {
+		protocolLog(stdout, "error", fmt.Sprintf("stopped: %v", err))
 		return 1
 	}
-	logger.Printf("stopped")
+	protocolLog(stdout, "info", "stopped")
 	return 0
 }
 
-// openLog opens the quiz's own log, quiz.log in dir, moving a large one
-// aside to quiz.log.1 first.
-func openLog(dir string) (*log.Logger, func(), error) {
-	path := filepath.Join(dir, "quiz.log")
-	if st, err := os.Stat(path); err == nil && st.Size() > maxLog {
-		os.Rename(path, path+".1")
-	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
-	if err != nil {
-		return nil, nil, fmt.Errorf("can't open its log in QUIZ_STATE_DIR: %v", err)
-	}
-	return log.New(f, "", log.LstdFlags), func() { f.Close() }, nil
+// protocolLog writes lifecycle diagnostics when the addon wire is not running.
+func protocolLog(out io.Writer, level, text string) {
+	json.NewEncoder(out).Encode(map[string]any{
+		"jsonrpc": "2.0", "method": "notifications/message",
+		"params": map[string]string{"level": level, "data": text},
+	})
 }
