@@ -1094,6 +1094,10 @@ func (s *server) control(c *addon.Context, action, id string) string {
 	case "start":
 		text = s.startNowLocked(q)
 	case "cancel": // as /quiz end does in a lobby, but saying so in the chat
+		if q.Buttons {
+			s.queue(addon.Op{Op: "buttons", Chat: q.Chat, Watch: q.ID, Text: introText(q),
+				Buttons: [][]addon.Button{{{Label: "✖️", Data: "cancel:" + q.ID, Style: addon.ButtonDanger}}}})
+		}
 		s.callOffLocked(q, lobbyOff)
 		text = cancelled
 	case "wait":

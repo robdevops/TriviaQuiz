@@ -2964,14 +2964,17 @@ func TestPressCancel(t *testing.T) {
 	id := quizID(t, c, chat)
 	c.react(false, from(clk, chat, alice))
 	c.react(false, from(clk, chat, bob))
+	cursor := c.outbox("0").Cursor
 	if got := c.press("cancel:"+id, from(clk, chat, bob)); got != onlyStarter {
 		t.Errorf("bob's cancel %q", got)
 	}
 	if got := c.press("cancel:"+id, from(clk, chat, alice)); got != cancelled {
 		t.Errorf("the cancel %q", got)
 	}
-	page := waitPosts(t, c, "0", 2)
-	if len(page.Ops) != 2 || page.Ops[0].Text != "The quiz is off." || page.Ops[1].Op != "unwatch" || page.Ops[1].Watch != id {
+	page := c.outbox(cursor)
+	if len(page.Ops) != 3 || page.Ops[0].Op != "buttons" || page.Ops[0].Watch != id ||
+		!reflect.DeepEqual(page.Ops[0].Buttons, [][]addon.Button{{{Label: "✖️", Data: "cancel:" + id, Style: addon.ButtonDanger}}}) ||
+		page.Ops[1].Text != "The quiz is off." || page.Ops[2].Op != "unwatch" || page.Ops[2].Watch != id {
 		t.Fatalf("cancel %+v", page)
 	}
 	clk.Advance(lobbyMax)
