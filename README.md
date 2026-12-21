@@ -44,7 +44,9 @@ the players and keeps a 7-day scoreboard.
   Beverage when it asks which beverage company), though what's left must
   then be spelt right, and a compound can be one word or two ("clown
   fish").
-- **Changing your mind.** Your last answer before time is up counts.
+- **Changing your mind.** Your last answer before time is up counts. The
+  bot reacts ✏️ to each answer it counts (✍ on Telegram, which has no ✏️
+  reaction).
 - **Hurry up.** The bot reacts ⏰ to a question with 5 seconds left (😱
   on Telegram, which doesn't take ⏰ as a reaction).
 - **Points.** 5, 10 or 15 for an easy, medium or hard question, and 5
@@ -87,7 +89,8 @@ Go 1.27 or newer.
    `quiz`. `chats: ["all"]` plays in every group; list group IDs to limit
    it, and add `"dms": true` to play in DMs too. The `model` permission
    is essential: the bot's model writes the questions. `react` lets the
-   bot put the ⏰ (😱 on Telegram) on a question with 5 seconds left.
+   bot put the ✏️ (✍ on Telegram) on a counted answer and the ⏰ (😱 on
+   Telegram) on a question with 5 seconds left.
 
    ```jsonc
    "quiz": {

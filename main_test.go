@@ -505,9 +505,11 @@ func words(r toolResult) string {
 	return strings.Join(parts, "\n")
 }
 
-// recorded is whether r records an answer; it asks for no reaction, as
-// reactions take from the chat's post budget.
-func recorded(r toolResult) bool { return words(r) == "Recorded." && r.Meta == nil }
+// recorded is whether r records an answer, with a ✏️ on it (the tests'
+// bot is on Signal).
+func recorded(r toolResult) bool {
+	return words(r) == "Recorded." && r.Meta != nil && r.Meta.React == "✏️"
+}
 
 const (
 	chat  = "c_one"
@@ -2170,6 +2172,39 @@ func TestWarnRestart(t *testing.T) {
 			t.Errorf("%s down: reveal %+v", tc.down, page)
 		}
 		c.close()
+	}
+}
+
+// A counted answer gets ✏️, or ✍ on Telegram, which takes only some emoji
+// as reactions (✍ among them): the chat's network, the call's on a bot on
+// several, else the bot's.
+func TestAnswerTelegram(t *testing.T) {
+	for _, tc := range []struct {
+		name, bot, chat, emoji string
+	}{
+		{"the bot on telegram", "telegram", "", "✍\uFE0F"},
+		{"a telegram chat on a bot on several", "signal", "telegram", "✍\uFE0F"},
+		{"a signal chat on a bot on several", "telegram", "signal", "✏️"},
+		{"the bot on signal", "signal", "", "✏️"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := &fakeClock{now: time.Date(2026, 11, 20, 14, 0, 0, 0, time.UTC)}
+			model := &fakeModel{}
+			model.add(asJSON(capital, peak, planet))
+			c := connect(t, testServer(t, t.TempDir(), clk, io.Discard), model)
+			c.initializeOn(tc.bot, true, true, false, false)
+			ctx := from(clk, chat, alice)
+			ctx.Network = tc.chat
+			c.quiz("3 30s", ctx)
+			c.note()
+			c.outbox("0")
+			clk.Advance(time.Second)
+			ctx = from(clk, chat, alice)
+			ctx.Network = tc.chat
+			if r := c.reply("A", ctx); words(r) != "Recorded." || r.Meta == nil || r.Meta.React != tc.emoji {
+				t.Fatalf("answer %q %+v, want %s", words(r), r.Meta, tc.emoji)
+			}
+		})
 	}
 }
 

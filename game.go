@@ -859,8 +859,8 @@ func medal(rank int) string {
 // leaves the player free to answer. A player's last answer before the
 // deadline counts, by when the bot got it: a new reply or an edit replaces
 // an earlier answer.
-// A recorded answer gets no reaction: reactions take from the chat's post
-// budget, and a reveal post refused by it is lost.
+// A recorded answer gets a ✏️ (✍ on Telegram, see answerEmoji); reactions
+// have their own rate, so they never cost the quiz its reveal.
 func (s *server) answer(c *addon.Context, msg string) addon.Result {
 	if !fromChat(c) {
 		return addon.Text(noChat)
@@ -919,7 +919,18 @@ func (s *server) answer(c *addon.Context, msg string) addon.Result {
 	}
 	s.mu.Unlock()
 	s.save()
-	return addon.Text("Recorded.")
+	return addon.Result{Content: addon.Text("Recorded.").Content, Meta: &addon.ResultMeta{React: answerEmoji(s.network(c))}}
+}
+
+// answerEmoji is the reaction to a recorded answer on network: Telegram
+// takes only some emoji as reactions, ✍ among them but not ✏️. It is
+// written ✍️ (with U+FE0F), which signalbot needs to see one emoji, and
+// sends to Telegram as ✍.
+func answerEmoji(network string) string {
+	if network == "telegram" {
+		return "✍\uFE0F"
+	}
+	return "✏️"
 }
 
 // reacted is a reaction to the quiz's messages: in the lobby, a player
