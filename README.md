@@ -53,6 +53,18 @@ Go 1.27 or newer.
    CGO_ENABLED=0 go build -ldflags='-s -w' -o /tmp/quiz . && sudo install -D -m 755 /tmp/quiz /opt/signalbot-addons/quiz
    ```
 
+   Or skip building: download the nightly build of `main` (untested; each
+   one replaces the last at
+   [releases/tag/nightly](https://github.com/robdevops/TriviaQuiz/releases/tag/nightly),
+   Linux amd64 and arm64):
+
+   ```
+   curl -fsSLO https://github.com/robdevops/TriviaQuiz/releases/download/nightly/quiz-linux-amd64.tar.gz
+   curl -fsSLO https://github.com/robdevops/TriviaQuiz/releases/download/nightly/SHA256SUMS
+   sha256sum -c --ignore-missing SHA256SUMS
+   tar -xzf quiz-linux-amd64.tar.gz && sudo install -D -m 755 quiz-linux-amd64/quiz /opt/signalbot-addons/quiz
+   ```
+
 2. **Add it to the MCP servers file** (`MCP_CONFIG`). It must be called
    `quiz`. `chats: ["all"]` plays in every group; list group IDs to limit
    it, and add `"dms": true` to play in DMs too. The `model` permission

@@ -1,0 +1,64 @@
+name: nightly
+# Builds Linux binaries of main every night and publishes them as the
+# "nightly" pre-release, which each run replaces, so its URL stays the same:
+# https://github.com/robdevops/TriviaQuiz/releases/tag/nightly
+on:
+  schedule:
+    - cron: "37 3 * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+jobs:
+  nightly:
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
+      CGO_ENABLED: "0"
+      GH_TOKEN: ${{ github.token }}
+      BIN: quiz
+      FILES: "LICENSE README.md"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: skip if main is unchanged
+        id: changed
+        run: |
+          if [ "${{ github.event_name }}" = schedule ] &&
+             [ "$(git rev-parse -q --verify 'refs/tags/nightly^{commit}' || true)" = "$GITHUB_SHA" ]; then
+            echo "nightly is already $GITHUB_SHA"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-go@v6
+        if: steps.changed.outputs.build == 'true'
+        with:
+          go-version-file: go.mod
+      - name: test
+        if: steps.changed.outputs.build == 'true'
+        run: |
+          go vet ./...
+          go test ./...
+      - name: build
+        if: steps.changed.outputs.build == 'true'
+        run: |
+          mkdir dist
+          for arch in amd64 arm64; do
+            dir="$BIN-linux-$arch"
+            mkdir "$dir"
+            GOOS=linux GOARCH=$arch go build -trimpath -ldflags "-s -w" -o "$dir/$BIN" .
+            for f in $FILES; do mkdir -p "$dir/$(dirname "$f")"; cp "$f" "$dir/$f"; done
+            tar -czf "dist/$dir.tar.gz" "$dir"
+          done
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+      - name: publish
+        if: steps.changed.outputs.build == 'true'
+        run: |
+          gh release delete nightly --cleanup-tag --yes || true
+          gh release create nightly dist/* --prerelease --target "$GITHUB_SHA" \
+            --title "Nightly $(date -u +%F) ($(git rev-parse --short HEAD))" \
+            --notes "Untested build of main at $GITHUB_SHA, replaced every night. Check the download with: sha256sum -c --ignore-missing SHA256SUMS"
