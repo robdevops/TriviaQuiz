@@ -10,26 +10,43 @@ the players and keeps a 7-day scoreboard.
 /quiz                      a quiz of general knowledge (QUIZ_QUESTIONS questions of QUIZ_TIME, default 5 of 35s)
 /quiz 80s music            a quiz on a topic, up to 60 characters
 /quiz 80s music 5 45s      with a number of questions (1 to 10) and a time for each (10s to 2m), at the end, in either order
-/quiz end, /quiz stop      finish now: the open question's answer and the results (only the player who started it)
+/quiz start                in the lobby, start now with 2 or more joined; it counts as your join (only the player who started it)
+/quiz wait                 in a lobby without buttons, start 30s later each time, up to the 15-minute limit (only the player who started it)
+/quiz end, /quiz stop      finish now: the open question's answer and the results, or call the lobby off (only the player who started it)
 /quiz scores               this chat's totals over the last 7 days
 ```
 
 ## How to play
 
-- **Joining.** In a group, react to the quiz's intro with any emoji to
-  join. Whoever starts it must react too. It needs at least 2 players.
-  It starts 30 seconds after the last one joins, and is called off if
-  fewer than 2 have joined after 15 minutes. The questions are written
-  while you join; if you're all in first, the bot says "🧠 Writing the
-  questions…" and starts once they're ready. On Telegram the bot sees
-  reactions only as a group admin.
+- **Joining.** In a group, press ✅ under the quiz's intro (on
+  Telegram and other chats with buttons; press it again to leave), or react to the intro with any
+  emoji (Signal; reactions count everywhere). Whoever starts it must join
+  too. It needs at least 2 players. On Signal it starts 30 seconds after
+  the last one joins; with buttons, when its starter presses ▶️ (✖️ calls it off).
+  Either way it is called off if it hasn't started after 15 minutes. The
+  questions are written while you join; if you're all in first, the bot
+  says "🧠 Writing the questions…" and starts once they're ready. On
+  Telegram the bot sees reactions only as a group admin.
+- **The lobby's buttons.** Where the chat has buttons (not Signal), the
+  intro has one row: `✅ 2` (Ready, for anyone, pressed again to leave; it shows how many joined),
+  then, for the player who started the quiz only, `Rounds: 5`, ▶️ (Start;
+  it shows once 2 have joined, and pressing it counts as joining) and ✖️
+  (Cancel). `Rounds` switches between what the quiz was started with and double
+  that, up to 10, and the intro is updated to the new number; each question's time is the command's (or the
+  default). On Signal, type `/quiz start`, `/quiz stop` and `/quiz wait`
+  instead.
 - **DMs.** There is no lobby: the quiz starts at once. Any message you
   send is an answer.
 - **Answering.** In a group, reply to one of the quiz's messages. For
   multiple choice, reply with the letter. For free text, reply with the
-  answer: case and small typos don't matter, numbers must be exact.
+  answer: case and small typos don't matter, numbers must be exact. Words
+  the question already gives can be left out ("Monster" for Monster
+  Beverage when it asks which beverage company), though what's left must
+  then be spelt right, and a compound can be one word or two ("clown
+  fish").
 - **Changing your mind.** Your last answer before time is up counts.
-- **Hurry up.** The bot reacts ⏰ to a question with 5 seconds left.
+- **Hurry up.** The bot reacts ⏰ to a question with 5 seconds left (😱
+  on Telegram, which doesn't take ⏰ as a reaction).
 - **Points.** 5, 10 or 15 for an easy, medium or hard question, and 5
   more for the first right answer (marked ⚡).
 - **Ending early.** A question ends once everyone who joined has
@@ -42,7 +59,8 @@ the players and keeps a 7-day scoreboard.
 
 ## Quick start
 
-You need signalbot at `c755fc7` or newer, with a model set up, and
+You need signalbot at `c755fc7` or newer (`f6a3c5c` or newer for the
+lobby's buttons), with a model set up, and
 Go 1.27 or newer.
 
 1. **Build it:**
@@ -69,7 +87,7 @@ Go 1.27 or newer.
    `quiz`. `chats: ["all"]` plays in every group; list group IDs to limit
    it, and add `"dms": true` to play in DMs too. The `model` permission
    is essential: the bot's model writes the questions. `react` lets the
-   bot put the ⏰ on a question with 5 seconds left.
+   bot put the ⏰ (😱 on Telegram) on a question with 5 seconds left.
 
    ```jsonc
    "quiz": {
@@ -92,7 +110,9 @@ are in [docs/DETAILS.md](docs/DETAILS.md#settings-in-full).
 ## Credits and privacy
 
 The questions come from the bot's own model, through MCP sampling. The
-topic and the quiz's prompt go to the model. Players' answers do not:
-the quiz marks them itself. It never logs names or message text.
+topic and the quiz's prompt go to the model. The quiz marks answers
+itself; a text answer it doesn't accept goes to the model at the reveal,
+to be marked leniently (misspellings, other names for the same thing),
+numbered and without names. It never logs names or message text.
 
 More: [docs/DETAILS.md](docs/DETAILS.md)

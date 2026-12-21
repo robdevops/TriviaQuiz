@@ -25,37 +25,49 @@ type server struct {
 	log   *log.Logger
 	doc   *state.Doc
 	srv   *addon.Server
-	slot  chan struct{} // one quiz written at a time, as the bot takes one sampling request at a time
+	slot  chan struct{} // one sampling request at a time, a quiz's writing or a question's marking, as the bot takes one at a time
 
 	randMu sync.Mutex
 	rand   *mrand.Rand
 
 	mu      sync.Mutex
-	quizzes map[string]*quiz              // by chat
-	timers  map[string]stopper            // each quiz's, by chat
-	asks    map[string]stopper            // each quiz's next question, posted after the gap, by chat
-	warns   map[string]stopper            // each quiz's ⏰ on its open question, warnBefore its deadline, by chat
-	gap     time.Duration                 // between a question's answer and the next question: gapTime, or 0 in most tests
-	writing map[string]bool               // chats whose quiz the model is writing
-	scores  map[string][]score            // by chat, the last scoreDays days
-	asked   map[string][]stamp            // by chat, the questions of the last askedDays days
-	prep    time.Duration                 // how long a lobby's questions may take to write: prepMax, or less in tests
-	preps   map[string]context.CancelFunc // stops writing a lobby's questions, by quiz
-	life    context.Context               // the session's, while serve runs: preparation ends with it
+	quizzes map[string]*quiz   // by chat
+	timers  map[string]stopper // each quiz's, by chat
+	asks    map[string]stopper // each quiz's next question, posted after the gap, by chat
+	warns   map[string]stopper // each quiz's ⏰ on its open question, warnBefore its deadline, by chat
+	gap     time.Duration      // between a question's answer and the next question: gapTime, or 0 in most tests
+	writing map[string]bool    // chats whose quiz the model is writing
+	scores  map[string][]score // by chat, the last scoreDays days
+	asked   map[string][]stamp // by chat, the questions of the last askedDays days
+	prep    time.Duration      // how long a lobby's questions may take to write: prepMax, or less in tests
+	judgeIn time.Duration      // how long the reveal waits for the model's marking: judgeTimeout, or less in tests
+	preps   map[string]prepRun // the writing of a lobby's questions, by quiz
+	prepGen int                // the last prepRun's gen
+	life    context.Context    // the session's, while serve runs: preparation ends with it
 	// stopping is set once the session is ending, before a sampling
 	// request fails for it, so preparation leaves its quiz as it is.
 	stopping bool
 
-	prepWG sync.WaitGroup // the preparations running
+	prepWG sync.WaitGroup // the preparations and markings running
 	saveMu sync.Mutex     // one save at a time, so the last one written is the newest
 }
 
-// quiz is one chat's quiz. Its answers are kept only as right or wrong:
-// what anyone replied is never kept.
+// prepRun is one run writing a lobby's questions: its stop, and which run
+// it is, so a run stopped and replaced, by a toggle back and forth, leaves
+// the next alone.
+type prepRun struct {
+	stop context.CancelFunc
+	gen  int
+}
+
+// quiz is one chat's quiz. Its answers are kept as right or wrong; only
+// the text of an answer to a text question the code marked wrong is kept,
+// for the model to mark at the reveal, and it goes with the question.
 type quiz struct {
 	ID        string            `json:"id"` // also the watch's
 	Chat      string            `json:"chat"`
-	Starter   string            `json:"starter"` // who may end it
+	Network   string            `json:"network,omitempty"` // the chat's network, as when the quiz began: "telegram" takes only some emoji as reactions
+	Starter   string            `json:"starter"`           // who may end it
 	Topic     string            `json:"topic"`
 	Questions []question        `json:"questions"`
 	Time      time.Duration     `json:"time"`    // each question's
@@ -73,10 +85,22 @@ type quiz struct {
 	Waiting   bool              `json:"waiting,omitempty"`   // its lobby is ready, and waits for its questions
 	Joined    []string          `json:"joined,omitempty"`    // who has joined
 	LastJoin  time.Time         `json:"lastJoin,omitempty"`  // when the last player joined: the quiz starts lobbyWait after
-	CallOff   time.Time         `json:"callOff,omitempty"`   // when the lobby gives up with fewer than minPlayers
-	Seq       int               `json:"seq"`                 // the answers recorded so far, to break ties
-	Points    map[string]int    `json:"points"`              // by player
-	Right     map[string]int    `json:"right"`               // questions right, by player
+	Extra     time.Duration     `json:"extra,omitempty"`     // the starter's extra wait on top of lobbyWait, from /quiz wait or ⏱ +30s
+	CallOff   time.Time         `json:"callOff,omitempty"`   // when the lobby gives up with fewer than minPlayers; with buttons, unless started
+	// Buttons marks a lobby on a bot that shows buttons: one row, ✅ (Ready)
+	// and the starter's toggle, ▶️ (Start) and ✖️ (Cancel), and no countdown:
+	// only the starter starts it. BaseWant is what it opened with, the
+	// toggle's first mode; the second doubles it, up to the limit.
+	Buttons  bool           `json:"buttons,omitempty"`
+	BaseWant int            `json:"baseWant,omitempty"`
+	Seq      int            `json:"seq"`    // the answers recorded so far, to break ties
+	Points   map[string]int `json:"points"` // by player
+	Right    map[string]int `json:"right"`  // questions right, by player
+	// Until is when the watch ends: the latest End can move to, as the
+	// model's marking delays the reveals, plus watchSlack.
+	Until     time.Time `json:"until,omitempty"`
+	judging   bool      // the model is marking the open question's answers
+	judgeFrom time.Time // when it began to
 }
 
 // question is one question as played: its choices already shuffled.
@@ -90,10 +114,12 @@ type question struct {
 	Explanation string   `json:"explanation"`
 }
 
-// answer is whether one player's first answer to the open question was
-// right, and when it was sent.
+// answer is whether one player's answer to the open question was right,
+// and when it was sent; for a text answer the code marked wrong, also what
+// it said, for the model to mark at the reveal.
 type answer struct {
 	Right bool      `json:"right"`
+	Text  string    `json:"text,omitempty"`
 	At    time.Time `json:"at"`
 	Seq   int       `json:"seq"`
 }
@@ -168,11 +194,12 @@ func newServer(cfg config, clk clock, rnd *mrand.Rand, logger *log.Logger) (*ser
 		gap:     cfg.gap,
 		writing: map[string]bool{},
 		prep:    prepMax,
-		preps:   map[string]context.CancelFunc{},
+		judgeIn: judgeTimeout,
+		preps:   map[string]prepRun{},
 		scores:  map[string][]score{},
 		asked:   map[string][]stamp{},
 	}
-	s.srv = addon.New(addon.Config{Name: "quiz", Title: "Quiz", Version: "1", Tools: s.tools(), Now: clk.Now, Changed: s.save})
+	s.srv = addon.New(addon.Config{Name: "quiz", Title: "Quiz", Tools: s.tools(), Now: clk.Now, Changed: s.save})
 	var st saved
 	if _, err := s.doc.Load(&st); err != nil {
 		return nil, err
@@ -200,6 +227,21 @@ func newServer(cfg config, clk clock, rnd *mrand.Rand, logger *log.Logger) (*ser
 			q.Right = map[string]int{}
 		}
 		s.quizzes[q.Chat] = q
+		if q.Preparing && len(q.Questions) > 0 && q.Waiting && len(q.Joined) >= minPlayers &&
+			q.End.Add(lateSlack).Sub(s.clock.Now())-settle < minTime { // it would start, but too late for even question 1
+			s.callOffLocked(q, restarted)
+			interrupted++
+			continue
+		}
+		if q.Preparing && len(q.Questions) > 0 { // more were being written: it plays those it has
+			s.toppedUpLocked(q)
+			waiting := q.Waiting
+			s.writtenLocked(q) // one that was ready starts now
+			if !waiting {
+				s.armLobby(q)
+			}
+			continue
+		}
 		if q.Preparing { // its questions were being written: they are lost
 			s.callOffLocked(q, restarted)
 			interrupted++
@@ -234,9 +276,9 @@ func newServer(cfg config, clk clock, rnd *mrand.Rand, logger *log.Logger) (*ser
 }
 
 // serve runs the session with the bot on in and out until in ends or
-// ctx does, as s.srv.Run does. Preparation runs in the session's context;
-// once the session is ending, it stops, leaving its quiz as it is, and
-// serve waits for it before returning.
+// ctx does, as s.srv.Run does. Preparation and marking run in the session's context;
+// once the session is ending, they stop, leaving their quiz as it is, and
+// serve waits for them before returning.
 func (s *server) serve(ctx context.Context, in io.Reader, out io.Writer) error {
 	life, end := context.WithCancel(context.Background())
 	s.mu.Lock()

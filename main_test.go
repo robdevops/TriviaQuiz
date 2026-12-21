@@ -10,12 +10,16 @@ import (
 	"log"
 	mrand "math/rand/v2"
 	"os"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/robdevops/signalbot/addon"
 )
 
 // fakeClock is a clock whose time moves only when a test says.
@@ -28,14 +32,10 @@ type fakeClock struct {
 type fakeTimer struct {
 	at      time.Time
 	f       func()
-	stopped bool
+	stopped atomic.Bool // a timer may be stopped as Advance fires it
 }
 
-func (t *fakeTimer) Stop() bool {
-	was := !t.stopped
-	t.stopped = true
-	return was
-}
+func (t *fakeTimer) Stop() bool { return !t.stopped.Swap(true) }
 
 func (c *fakeClock) Now() time.Time {
 	c.mu.Lock()
@@ -66,7 +66,7 @@ func (c *fakeClock) Advance(d time.Duration) {
 	c.mu.Unlock()
 	slices.SortStableFunc(due, func(a, b *fakeTimer) int { return a.at.Compare(b.at) })
 	for _, t := range due {
-		if !t.stopped {
+		if !t.stopped.Load() {
 			t.f()
 		}
 	}
@@ -393,7 +393,28 @@ func (c *client) initialize(sampling, replies bool) {
 // bot at signalbot fe51891 does.
 func (c *client) initializeWith(sampling, replies, reactions bool) {
 	c.t.Helper()
-	caps := map[string]any{"experimental": map[string]any{vendor + "addon": map[string]any{"version": 1, "network": "signal", "watchReplies": replies, "watchReactions": reactions}}}
+	c.initializeCaps(sampling, replies, reactions, false)
+}
+
+// initializeCaps is initializeWith, offering buttons too if asked, as a
+// bot on a network that has them does.
+func (c *client) initializeCaps(sampling, replies, reactions, buttons bool) {
+	c.t.Helper()
+	network := "signal"
+	if buttons {
+		network = "telegram"
+	}
+	c.initializeOn(network, sampling, replies, reactions, buttons)
+}
+
+// initializeOn is initializeCaps with the bot saying it is on network.
+func (c *client) initializeOn(network string, sampling, replies, reactions, buttons bool) {
+	c.t.Helper()
+	addonCaps := map[string]any{"version": 1, "network": network, "watchReplies": replies, "watchReactions": reactions}
+	if buttons {
+		addonCaps["buttons"] = true
+	}
+	caps := map[string]any{"experimental": map[string]any{vendor + "addon": addonCaps}}
 	if sampling {
 		caps["sampling"] = map[string]any{}
 	}
@@ -415,6 +436,9 @@ func from(clk clock, chat, user string) callContext {
 // tool calls a tool as the bot does, with the message's context in _meta.
 func (c *client) tool(name string, args map[string]string, ctx callContext) toolResult {
 	c.t.Helper()
+	if ctx.Network == "" { // a bot on one network: its chats show buttons if it does
+		ctx.Buttons = c.s.srv.Buttons()
+	}
 	var r toolResult
 	c.result("tools/call", map[string]any{
 		"name": name, "arguments": args,
@@ -569,7 +593,7 @@ func TestInitializeAndTools(t *testing.T) {
 			t.Errorf("tool %+v", tl)
 		}
 	}
-	if !slices.Equal(names, []string{"quiz", "quiz_answer"}) {
+	if !slices.Equal(names, []string{"quiz", "quiz_answer", "quiz_press"}) {
 		t.Errorf("tools %v", names)
 	}
 	if r := c.request("tools/call", map[string]any{"name": "nope"}); r.Error == nil || r.Error.Code != codeInvalidParams {
@@ -614,7 +638,7 @@ func TestQuiz(t *testing.T) {
 	}
 	w := *r.Meta.Watch
 	if w.ID == "" || !w.Replies || w.Pattern != "" || w.Tool != "quiz_answer" || w.Guard != "" ||
-		w.Until != began.Add(3*(20*time.Second+settle)+watchSlack).Format(time.RFC3339) {
+		w.Until != began.Add(3*(20*time.Second+settle)+judgeTimeout+watchSlack).Format(time.RFC3339) {
 		t.Errorf("watch %+v", w)
 	}
 	if intro := words(r); !strings.HasPrefix(intro, "🧠 **Quiz: australia** · 3 questions, 20s each.\n") || strings.Contains(intro, "Question 1") {
@@ -949,6 +973,16 @@ func TestShuffle(t *testing.T) {
 
 // The checks each question must pass.
 func TestCheck(t *testing.T) {
+	// An answer the question only contains inside a longer word, or one too
+	// short to tell, isn't given away.
+	for _, tc := range []struct {
+		q, a string
+		want bool
+	}{{"Which city is home to the Chengdu panda base?", "Chengdu", true}, {"What did the Parisians call it?", "Paris", false}, {"Is it on?", "On", false}, {"In which year, 1969, did it land?", "1969", true}, {"Who recorded the 1965 single My Generation?", "The Who", false}, {"Which band recorded My Generation?", "Which", false}} {
+		if got := givesAway(tc.q, tc.a); got != tc.want {
+			t.Errorf("givesAway(%q, %q) = %v", tc.q, tc.a, got)
+		}
+	}
 	s := testServer(t, t.TempDir(), &fakeClock{}, io.Discard)
 	long := strings.Repeat("x", 301)
 	for _, tc := range []struct {
@@ -964,6 +998,8 @@ func TestCheck(t *testing.T) {
 		{textQ("None?", "easy"), "has no accepted answers"},
 		{textQ("Blank?", "easy", " ", "the"), "has no accepted answers"},
 		{textQ("Where?", "easy", "Paris", "https://example.com/paris"), "has a link"},
+		{choiceQ("Which city is home to the Chengdu Research Base of Giant Panda Breeding?", "medium", 3, "Guiyang", "Chongqing", "Kunming", "Chengdu"), "names its answer in the question"},
+		{textQ("Who wrote the novel known as Tolstoy's War and Peace?", "easy", "Leo Tolstoy", "Tolstoy"), "names its answer in the question"},
 		{map[string]any{"q": "Kind?", "kind": "essay", "difficulty": "easy", "explanation": "x"}, `has a kind that is neither "choice" nor "text"`},
 		{map[string]any{"q": "Answer?", "kind": "choice", "difficulty": "easy", "choices": []string{"a1", "b1", "c1", "d1"}, "answer": "B", "explanation": "x"}, "isn't an object in the form asked for"},
 		{map[string]any{"q": "Missing?", "kind": "choice", "difficulty": "easy", "choices": []string{"a1", "b1", "c1", "d1"}, "explanation": "x"}, "has an answer that isn't among its choices"},
@@ -1021,6 +1057,32 @@ func TestMarking(t *testing.T) {
 	} {
 		if got := markText(tc.reply, tc.accepted); got != tc.right {
 			t.Errorf("%q for %q: %v", tc.reply, tc.accepted, got)
+		}
+	}
+	// Words the question already gives may be left out, a compound may be
+	// one word or two, and words that only ask (type, which) aren't given.
+	for _, tc := range []struct {
+		q, reply string
+		accepted []string
+		right    bool
+	}{
+		{"Which beverage company is listed on Nasdaq under the ticker MNST?", "monster", []string{"Monster Beverage"}, true},
+		{"Which beverage company is listed on Nasdaq under the ticker MNST?", "Monster Beverages", []string{"Monster Beverage"}, true},
+		{"What type of fish lives among sea anemones?", "clown", []string{"Clownfish"}, true},
+		{"What type of fish lives among sea anemones?", "clown fish", []string{"Clownfish"}, true},
+		{"What type of fish lives among sea anemones?", "fish", []string{"Clownfish"}, false},
+		{"What type of machine typed letters before computers?", "writer", []string{"Typewriter"}, false},
+		{"Which company makes the iPhone?", "inc", []string{"Apple Inc"}, false},
+		{"Who painted the Mona Lisa?", "Leonardo", []string{"Leonardo da Vinci"}, false},
+		// A shortened form gets no slip: it may be all that tells two answers apart.
+		{"Which Bush was the 43rd president of the United States?", "George H", []string{"George W. Bush"}, false},
+		{"Which Bush was the 43rd president of the United States?", "George W", []string{"George W. Bush"}, true},
+		{"Which Bush was the 43rd president of the United States?", "GeorgeW", []string{"George W. Bush"}, true},
+		{"Which Bush was the 41st president of the United States?", "George W", []string{"George H. W. Bush"}, false},
+		{"Which beverage company is listed on Nasdaq under the ticker MNST?", "Monstr", []string{"Monster Beverage"}, false},
+	} {
+		if got := markGiven(tc.q, tc.reply, tc.accepted); got != tc.right {
+			t.Errorf("%q for %q to %q: %v", tc.reply, tc.accepted, tc.q, got)
 		}
 	}
 	for reply, want := range map[string]int{"a": 0, "B": 1, " c) ": 2, "(D)": 3, "d.": 3} {
@@ -1302,7 +1364,7 @@ func TestConfig(t *testing.T) {
 		t.Errorf("set %+v %v", c, err)
 	}
 	s := &server{cfg: c}
-	if p := s.systemPrompt(); !strings.Contains(p, "Make every question hard") || !strings.Contains(p, "in Deutsch.") {
+	if p := s.systemPrompt(); !strings.Contains(p, "Make every question hard") || !strings.Contains(p, "in Deutsch.") || !strings.Contains(p, "all four choices are the same kind of thing") {
 		t.Errorf("prompt %q", p)
 	}
 	for _, bad := range [][]string{
@@ -1385,8 +1447,14 @@ func TestEarlyEnd(t *testing.T) {
 	if r := c.reply("Everest", after); recorded(r) {
 		t.Errorf("an answer after the early end: %+v", r)
 	}
+	model.add(`{"answers":[{"id":1,"right":false}]}`) // the model marks K2 too, at the early end
 	clk.Advance(settle)
-	c.note()
+	waitOps(t, c, page.Cursor, 2)
+	if reqs := model.sent(); len(reqs) != 3 { // 2 to write the quiz, too few the first time, then 1 to mark
+		t.Errorf("%d requests", len(reqs))
+	} else if _, items := judgedItems(t, reqs[2]); !slices.Equal(items, []string{"K2"}) { // marked once, at the early end
+		t.Errorf("judged %q", items)
+	}
 	clk.Advance(50 * time.Second) // past when question 2's ⏰ was due, which it ended too early for, and before question 3's
 	page = c.outbox(page.Cursor)
 	if len(page.Ops) != 2 || !strings.Contains(page.Ops[0].Text, "Everest") || !strings.HasPrefix(page.Ops[1].Text, "**Question 3 of 3**") {
@@ -1420,7 +1488,7 @@ func TestGap(t *testing.T) {
 	model.add(asJSON(capital, peak, planet))
 	began := clk.Now()
 	r := c.quiz("20s", from(clk, chat, alice))
-	if w := r.Meta.Watch; w.Until != began.Add(3*(20*time.Second+settle)+2*gapTime+watchSlack).Format(time.RFC3339) {
+	if w := r.Meta.Watch; w.Until != began.Add(3*(20*time.Second+settle)+2*gapTime+judgeTimeout+watchSlack).Format(time.RFC3339) {
 		t.Errorf("watch until %s", w.Until)
 	}
 	c.note()
@@ -1700,7 +1768,7 @@ func TestPrepareInLobby(t *testing.T) {
 	if !strings.HasPrefix(words(r), "🧠 **Quiz: space** · 3 questions, 20s each.\n👋 **React to this message") || r.Meta == nil || r.Meta.Watch == nil || !r.Meta.Watch.Reactions {
 		t.Fatalf("lobby intro %+v", r)
 	}
-	if want := began.Add(max(lobbyMax, prepMax) + 3*(20*time.Second+settle) + watchSlack).Format(time.RFC3339); r.Meta.Watch.Until != want {
+	if want := began.Add(max(lobbyMax, prepMax) + 3*(20*time.Second+settle) + 3*judgeTimeout + watchSlack).Format(time.RFC3339); r.Meta.Watch.Until != want {
 		t.Errorf("until %s, want %s", r.Meta.Watch.Until, want)
 	}
 	waitFor(t, "sampling request", func() bool { return len(model.sent()) == 1 })
@@ -1710,8 +1778,8 @@ func TestPrepareInLobby(t *testing.T) {
 	if req := model.sent()[0]; req.Meta.Chat != chat || req.Messages[0].Content.Text != `Write 3 questions on this topic: "space"` {
 		t.Errorf("request %+v", req)
 	}
-	if got := words(c.quiz("", from(clk, chat, bob))); got != "A quiz is on: question 1 of 3." {
-		t.Errorf("a second /quiz: %q", got)
+	if got := words(c.quiz("", from(clk, chat, bob))); got != "A quiz is waiting for players: react to its message to join, or /quiz start." {
+		t.Errorf("a second /quiz in the lobby: %q", got)
 	}
 	c.react(false, from(clk, chat, alice))
 	c.react(false, from(clk, chat, bob))
@@ -2105,6 +2173,65 @@ func TestWarnRestart(t *testing.T) {
 	}
 }
 
+// Telegram takes only some emoji as reactions, ⏰ not among them: there
+// the 5 seconds left are 😱. The chat's network is the call's, on a bot on
+// several, else the bot's; the quiz keeps it, across a restart too.
+func TestWarnTelegram(t *testing.T) {
+	for _, tc := range []struct {
+		name, bot, chat, emoji string
+	}{
+		{"the bot on telegram", "telegram", "", "😱"},
+		{"a telegram chat on a bot on several", "signal", "telegram", "😱"},
+		{"a signal chat on a bot on several", "telegram", "signal", "⏰"},
+		{"the bot on signal", "signal", "", "⏰"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := &fakeClock{now: time.Date(2026, 11, 20, 14, 0, 0, 0, time.UTC)}
+			dir := t.TempDir()
+			model := &fakeModel{}
+			model.add(asJSON(capital, peak, planet))
+			c := connect(t, testServer(t, dir, clk, io.Discard), model)
+			c.initializeOn(tc.bot, true, true, false, false)
+			ctx := from(clk, chat, alice)
+			ctx.Network = tc.chat
+			c.quiz("3 30s", ctx)
+			c.note()
+			page := c.outbox("0")
+			q1 := page.Ops[0].ID
+			clk.Advance(25 * time.Second)
+			c.note()
+			page = c.outbox(page.Cursor)
+			if len(page.Ops) != 1 || page.Ops[0].Op != "react" || page.Ops[0].Post != q1 || page.Ops[0].Emoji != tc.emoji {
+				t.Fatalf("question 1's warning %+v, want %s", page, tc.emoji)
+			}
+			clk.Advance(5*time.Second + settle)
+			c.note()
+			page = c.outbox(page.Cursor)
+			if len(page.Ops) != 2 || page.Ops[0].ReplyTo != q1 {
+				t.Fatalf("question 1's reveal %+v", page)
+			}
+			q2 := page.Ops[1].ID
+			c.close()
+
+			// Back on a bot that says another network: question 2 keeps its chat's.
+			other := "signal"
+			if tc.bot == "signal" {
+				other = "telegram"
+			}
+			clk = &fakeClock{now: clk.Now().Add(10 * time.Second)}
+			c = connect(t, testServer(t, dir, clk, io.Discard), nil)
+			c.initializeOn(other, false, false, false, false)
+			page = c.outbox("old")
+			clk.Advance(15 * time.Second)
+			page = c.outbox(page.Cursor)
+			if len(page.Ops) != 1 || page.Ops[0].Op != "react" || page.Ops[0].Post != q2 || page.Ops[0].Emoji != tc.emoji {
+				t.Fatalf("question 2's warning after a restart %+v, want %s", page, tc.emoji)
+			}
+			c.close()
+		})
+	}
+}
+
 // A question shorter than 10s, as a crafted state could have, gets no ⏰:
 // there'd be little time to warn of.
 func TestWarnShort(t *testing.T) {
@@ -2155,5 +2282,888 @@ func TestNoAnswerRetried(t *testing.T) {
 	}
 	if n := len(model.sent()); n != 4 {
 		t.Errorf("%d requests, want 4", n)
+	}
+}
+
+// buttonBegin is lobbyBegin with a bot that shows buttons, if asked.
+func buttonBegin(t *testing.T, buttons bool) (*fakeClock, *client, *fakeModel, func()) {
+	t.Helper()
+	clk := &fakeClock{now: time.Date(2026, 11, 20, 14, 0, 0, 0, time.UTC)}
+	model := &fakeModel{gate: make(chan struct{})}
+	c := connect(t, testServer(t, t.TempDir(), clk, &syncBuffer{}), model)
+	release := sync.OnceFunc(func() { close(model.gate) })
+	t.Cleanup(release)
+	c.initializeCaps(true, true, true, buttons)
+	return clk, c, model, release
+}
+
+// press is a press of a button under the quiz's lobby message, as the bot
+// passes it, returning the pop-up.
+func (c *client) press(data string, ctx callContext) string {
+	c.t.Helper()
+	return words(c.tool("quiz_press", map[string]string{"press": data}, ctx))
+}
+
+// quizID is the ID of the quiz in chat.
+func quizID(t *testing.T, c *client, chat string) string {
+	t.Helper()
+	c.s.mu.Lock()
+	defer c.s.mu.Unlock()
+	q := c.s.quizzes[chat]
+	if q == nil {
+		t.Fatal("no quiz")
+	}
+	return q.ID
+}
+
+// startsAt is when the lobby in chat is due to start.
+func startsAt(c *client, chat string) time.Time {
+	c.s.mu.Lock()
+	defer c.s.mu.Unlock()
+	return startAt(c.s.quizzes[chat])
+}
+
+// gold is one more question, for a lobby's top-up.
+var gold = textQ("What is the chemical symbol for gold?", "easy", "Au")
+
+// posts are ops without the buttons ops: what the chat sees posted.
+func posts(ops []outboxOp) []outboxOp {
+	return slices.DeleteFunc(slices.Clone(ops), func(o outboxOp) bool { return o.Op == "buttons" })
+}
+
+// waitPosts is waitOps counting only posts, unwatches and reactions, and
+// returns those.
+func waitPosts(t *testing.T, c *client, cursor string, n int) outboxPage {
+	t.Helper()
+	var p outboxPage
+	waitFor(t, fmt.Sprintf("%d posts", n), func() bool {
+		for len(c.notes) > 0 {
+			<-c.notes
+		}
+		p = c.outbox(cursor)
+		return len(posts(p.Ops)) >= n
+	})
+	p.Ops = posts(p.Ops)
+	return p
+}
+
+// labels are the labels of rows, which must be one row.
+func labels(t *testing.T, rows [][]addon.Button) []string {
+	t.Helper()
+	if len(rows) != 1 {
+		t.Fatalf("%d rows, want 1: %+v", len(rows), rows)
+	}
+	var l []string
+	for _, b := range rows[0] {
+		l = append(l, b.Label)
+	}
+	return l
+}
+
+// lastRow waits for a buttons op after cursor for the quiz id, checks
+// that it is the newest op, and returns its labels and the cursor after
+// it.
+func lastRow(t *testing.T, c *client, cursor, id string) ([]string, string) {
+	t.Helper()
+	p := waitOps(t, c, cursor, 1)
+	o := p.Ops[len(p.Ops)-1]
+	if o.Op != "buttons" || o.Chat != chat || o.Watch != id {
+		t.Fatalf("buttons op %+v", o)
+	}
+	return labels(t, o.Buttons), p.Cursor
+}
+
+// The lobby's answer has one row of buttons, on a bot that shows buttons,
+// in a group: ✅ (Ready) with its count, the toggle of the number of
+// questions (no answer timer) and ✖️ (Cancel); its
+// texts say to press, not to react. None in a DM, or on a bot without
+// them, where the texts stay as they were.
+func TestLobbyButtons(t *testing.T) {
+	clk, c, model, release := buttonBegin(t, true)
+	model.add(asJSON(capital, peak, planet), asJSON(landing, element, capital))
+	release()
+	began := clk.Now()
+	r := c.quiz("3 20s", from(clk, chat, alice))
+	id := quizID(t, c, chat)
+	want := [][]addon.Button{{
+		{Label: "✅ 0", Data: "ready:" + id},
+		{Label: "Rounds: 3", Data: "t1:" + id},
+		{Label: "✖️", Data: "cancel:" + id},
+	}}
+	if r.Meta == nil || r.Meta.Watch == nil || !reflect.DeepEqual(r.Meta.Buttons, want) || r.Meta.OnPress != "quiz_press" {
+		t.Fatalf("lobby answer %+v", r.Meta)
+	}
+	// The watch covers the toggle's larger setting, after the lobby and a
+	// top-up of the questions.
+	if until := began.Add(lobbyMax + prepMax + 6*(20*time.Second+settle) + 6*judgeTimeout + watchSlack).Format(time.RFC3339); r.Meta.Watch.Until != until {
+		t.Errorf("until %s, want %s", r.Meta.Watch.Until, until)
+	}
+	got := words(r)
+	for _, s := range []string{"🧠 **Quiz** · 3 questions, 20s each.\n👋 **Press ✅ to join**, whoever started it too", "presses ▶️ when everyone's in", "✖️ calls it off", "change the number of rounds with its button"} {
+		if !strings.Contains(got, s) {
+			t.Errorf("intro with buttons lacks %q: %q", s, got)
+		}
+	}
+	if strings.Contains(strings.ToLower(got), "react") || strings.Contains(got, "30 seconds") {
+		t.Errorf("intro with buttons %q", got)
+	}
+	if got := words(c.quiz("", from(clk, chat, bob))); got != "A quiz is waiting for players: press ✅ under its message to join." {
+		t.Errorf("a second /quiz in the lobby: %q", got)
+	}
+	waitPrepared(t, c, chat)
+	dm := from(clk, "c_dm", alice)
+	dm.Group = false
+	if r := c.quiz("3 20s", dm); r.Meta == nil || r.Meta.Buttons != nil || r.Meta.OnPress != "" {
+		t.Errorf("a DM's quiz has buttons: %+v", r.Meta)
+	}
+
+	clk, c, model, release = buttonBegin(t, false)
+	model.add(asJSON(capital, peak, planet))
+	release()
+	if r := c.quiz("3 20s", from(clk, chat, alice)); r.Meta == nil || r.Meta.Watch == nil || r.Meta.Buttons != nil || r.Meta.OnPress != "" {
+		t.Errorf("buttons on a bot without them: %+v", r.Meta)
+	} else if got := words(r); !strings.HasPrefix(got, "🧠 **Quiz** · 3 questions, 20s each.\n👋 **React to this message with any emoji to join**, whoever started it too: the quiz starts 30 seconds after the last player joins, once at least 2 have.") || strings.Contains(got, "Ready") {
+		t.Errorf("intro without buttons %q", got)
+	}
+	if got := words(c.quiz("", from(clk, chat, bob))); got != "A quiz is waiting for players: react to its message to join, or /quiz start." {
+		t.Errorf("a second /quiz in the lobby without buttons: %q", got)
+	}
+	waitPrepared(t, c, chat)
+}
+
+// Every join and leave, by ✅ (Ready) or by reaction, replaces the row with
+// the new count, under the lobby's own answer; ✅ toggles, the starter's
+// too; ▶️ (Start) shows from 2 joined, and goes again below 2.
+func TestPressReady(t *testing.T) {
+	clk, c, model, release := buttonBegin(t, true)
+	model.add(asJSON(capital, peak, planet))
+	release()
+	c.quiz("3 1m", from(clk, chat, alice))
+	waitPrepared(t, c, chat)
+	id := quizID(t, c, chat)
+	if got := c.press("ready:"+id, from(clk, chat, bob)); got != "You're in: 1 ready." {
+		t.Errorf("bob's ready %q", got)
+	}
+	p := waitOps(t, c, "0", 1)
+	one := [][]addon.Button{{
+		{Label: "✅ 1", Data: "ready:" + id},
+		{Label: "Rounds: 3", Data: "t1:" + id},
+		{Label: "✖️", Data: "cancel:" + id},
+	}}
+	if len(p.Ops) != 1 || p.Ops[0].Op != "buttons" || p.Ops[0].Chat != chat || p.Ops[0].Watch != id || !reflect.DeepEqual(p.Ops[0].Buttons, one) || p.Ops[0].Text != "" {
+		t.Fatalf("buttons op %+v", p.Ops)
+	}
+	cursor := p.Cursor
+	if got := c.press("ready:"+id, from(clk, chat, bob)); got != "You're out: 0 ready." {
+		t.Errorf("bob's second ready %q", got)
+	}
+	l, cursor := lastRow(t, c, cursor, id)
+	if !slices.Equal(l, []string{"✅ 0", "Rounds: 3", "✖️"}) {
+		t.Errorf("after an unready %v", l)
+	}
+	if got := c.press("ready:"+id, from(clk, chat, bob)); got != "You're in: 1 ready." {
+		t.Errorf("bob's third ready %q", got)
+	}
+	if l, cursor = lastRow(t, c, cursor, id); !slices.Equal(l, []string{"✅ 1", "Rounds: 3", "✖️"}) {
+		t.Errorf("after a re-ready %v", l)
+	}
+	c.react(false, from(clk, chat, bob)) // a reaction after it changes nothing
+	if p := c.outbox(cursor); len(p.Ops) != 0 {
+		t.Errorf("ops with no change: %+v", p.Ops)
+	}
+	c.react(false, from(clk, chat, alice)) // a reaction is a join too
+	two := [][]addon.Button{{
+		{Label: "✅ 2", Data: "ready:" + id},
+		{Label: "Rounds: 3", Data: "t1:" + id},
+		{Label: "▶️", Data: "start:" + id},
+		{Label: "✖️", Data: "cancel:" + id},
+	}}
+	p = waitOps(t, c, cursor, 1)
+	if len(p.Ops) != 1 || !reflect.DeepEqual(p.Ops[0].Buttons, two) || p.Ops[0].Watch != id {
+		t.Fatalf("buttons at 2 %+v", p.Ops)
+	}
+	c.react(true, from(clk, chat, bob)) // bob takes his back: he leaves, and Start goes
+	l, cursor = lastRow(t, c, p.Cursor, id)
+	if !slices.Equal(l, []string{"✅ 1", "Rounds: 3", "✖️"}) {
+		t.Errorf("after a leave %v", l)
+	}
+	if got := c.press("ready:"+id, from(clk, chat, bob)); got != "You're in: 2 ready." {
+		t.Errorf("bob's ready again %q", got)
+	}
+	if l, cursor = lastRow(t, c, cursor, id); !slices.Equal(l, []string{"✅ 2", "Rounds: 3", "▶️", "✖️"}) {
+		t.Errorf("back at 2 %v", l)
+	}
+	// ✅ again is a leave, as a reaction taken back is: Start goes at 1.
+	if got := c.press("ready:"+id, from(clk, chat, bob)); got != "You're out: 1 ready." {
+		t.Errorf("bob's unready at 2 %q", got)
+	}
+	if l, cursor = lastRow(t, c, cursor, id); !slices.Equal(l, []string{"✅ 1", "Rounds: 3", "✖️"}) {
+		t.Errorf("after an unready at 2 %v", l)
+	}
+	// The starter may unready too.
+	if got := c.press("ready:"+id, from(clk, chat, alice)); got != "You're out: 0 ready." {
+		t.Errorf("alice's unready %q", got)
+	}
+	if l, cursor = lastRow(t, c, cursor, id); !slices.Equal(l, []string{"✅ 0", "Rounds: 3", "✖️"}) {
+		t.Errorf("after the starter's unready %v", l)
+	}
+	c.press("ready:"+id, from(clk, chat, alice))
+	if got := c.press("ready:"+id, from(clk, chat, bob)); got != "You're in: 2 ready." {
+		t.Errorf("bob's ready once more %q", got)
+	}
+	if l, _ := lastRow(t, c, cursor, id); !slices.Equal(l, []string{"✅ 2", "Rounds: 3", "▶️", "✖️"}) {
+		t.Errorf("at 2 once more %v", l)
+	}
+	clk.Advance(5 * lobbyWait) // no countdown
+	if p := posts(c.outbox("0").Ops); len(p) != 0 {
+		t.Fatalf("started on its own: %+v", p)
+	}
+	if got := c.press("start:"+id, from(clk, chat, alice)); got != starting {
+		t.Errorf("the start %q", got)
+	}
+	page := waitPosts(t, c, "0", 1)
+	if len(page.Ops) != 1 || !strings.HasPrefix(page.Ops[0].Text, "**Question 1 of 3**") {
+		t.Fatalf("question 1 %+v", page)
+	}
+	c.s.mu.Lock()
+	if q := c.s.quizzes[chat]; q.Lobby || !slices.Equal(q.Players, []string{alice, bob}) {
+		t.Errorf("quiz %+v", q)
+	}
+	c.s.mu.Unlock()
+	for _, data := range []string{"ready:" + id, "t1:" + id, "t2:" + id, "start:" + id, "cancel:" + id} {
+		if got := c.press(data, from(clk, chat, "u_carol")); got != alreadyOn {
+			t.Errorf("%s after the start %q", data, got)
+		}
+	}
+	if got := c.press("ready:"+id, from(clk, chat, bob)); got != alreadyOn { // no unready once started
+		t.Errorf("bob's ready after the start %q", got)
+	}
+	if got := c.press("wait:"+id, from(clk, chat, alice)); got != quizOver {
+		t.Errorf("an old +30s press %q", got)
+	}
+	if got := c.press("ready:qold", from(clk, chat, "u_carol")); got != quizOver {
+		t.Errorf("a ready under an older quiz %q", got)
+	}
+	c.quiz("end", from(clk, chat, alice))
+	if got := c.press("ready:"+id, from(clk, chat, "u_carol")); got != quizOver {
+		t.Errorf("a ready once over %q", got)
+	}
+}
+
+// ▶️ (Start) is the starter's alone; it counts as their join, and starts
+// the quiz at once; typed with fewer than 2, it says to press ✅ (Ready).
+func TestPressStart(t *testing.T) {
+	clk, c, model, release := buttonBegin(t, true)
+	model.add(asJSON(capital, peak, planet))
+	release()
+	c.quiz("3 1m", from(clk, chat, alice))
+	waitPrepared(t, c, chat)
+	id := quizID(t, c, chat)
+	if got := c.press("start:"+id, from(clk, chat, bob)); got != onlyStarter {
+		t.Errorf("bob's press %q", got)
+	}
+	if got := words(c.quiz("start", from(clk, chat, alice))); got != needReady {
+		t.Errorf("a start alone %q", got)
+	}
+	l, cursor := lastRow(t, c, "0", id) // the start was alice's join
+	if !slices.Equal(l, []string{"✅ 1", "Rounds: 3", "✖️"}) {
+		t.Errorf("after alice's start %v", l)
+	}
+	if got := words(c.quiz("wait", from(clk, chat, alice))); got != noCountdown {
+		t.Errorf("/quiz wait %q", got)
+	}
+	c.react(false, from(clk, chat, bob))
+	if l, _ := lastRow(t, c, cursor, id); len(l) != 4 || l[2] != "▶️" {
+		t.Errorf("at 2 %v", l)
+	}
+	clk.Advance(lobbyWait)
+	if p := posts(c.outbox("0").Ops); len(p) != 0 {
+		t.Fatalf("started on its own: %+v", p)
+	}
+	if got := c.press("start:"+id, from(clk, chat, alice)); got != starting {
+		t.Errorf("the start %q", got)
+	}
+	page := waitPosts(t, c, "0", 1)
+	if len(page.Ops) != 1 || !strings.HasPrefix(page.Ops[0].Text, "**Question 1 of 3**") {
+		t.Fatalf("question 1 %+v", page)
+	}
+	if got := words(c.quiz("", from(clk, chat, bob))); got != "A quiz is on: question 1 of 3." {
+		t.Errorf("a second /quiz once on: %q", got)
+	}
+	if got := c.press("start:qold", from(clk, chat, alice)); got != quizOver {
+		t.Errorf("a press under an older quiz %q", got)
+	}
+	c.quiz("end", from(clk, chat, alice))
+	if got := c.press("start:"+id, from(clk, chat, alice)); got != quizOver {
+		t.Errorf("a press once over %q", got)
+	}
+	if got := c.press("nonsense", from(clk, chat, alice)); got != quizOver {
+		t.Errorf("a press with bad data %q", got)
+	}
+}
+
+// With buttons there is no countdown: the lobby waits for ▶️ (Start), and is
+// called off at lobbyMax all the same, with enough players or without,
+// across a restart too.
+func TestButtonsNoCountdown(t *testing.T) {
+	clk, c, model, release := buttonBegin(t, true)
+	model.add(asJSON(capital, peak, planet), asJSON(landing, element, gold))
+	release()
+	began := clk.Now()
+	c.quiz("3 20s", from(clk, chat, alice))
+	waitPrepared(t, c, chat)
+	id := quizID(t, c, chat)
+	c.press("ready:"+id, from(clk, chat, alice))
+	c.press("ready:"+id, from(clk, chat, bob))
+	clk.Advance(10 * time.Minute)
+	dir := c.s.cfg.StateDir
+	c.close()
+	clk = &fakeClock{now: clk.Now()}
+	c = connect(t, testServer(t, dir, clk, &syncBuffer{}), nil)
+	c.initializeCaps(false, true, true, true)
+	clk.Advance(began.Add(lobbyMax).Sub(clk.Now()) - time.Second)
+	if p := posts(c.outbox("0").Ops); len(p) != 0 {
+		t.Fatalf("started on its own: %+v", p)
+	}
+	clk.Advance(time.Second)
+	page := waitPosts(t, c, "0", 2)
+	if len(page.Ops) != 2 || page.Ops[0].Text != notStarted || page.Ops[1].Op != "unwatch" || page.Ops[1].Watch != id {
+		t.Fatalf("called off %+v", page.Ops)
+	}
+
+	clk, c, model, release = buttonBegin(t, true)
+	model.add(asJSON(capital, peak, planet))
+	release()
+	began = clk.Now()
+	c.quiz("3 20s", from(clk, chat, alice))
+	waitPrepared(t, c, chat)
+	c.press("ready:"+quizID(t, c, chat), from(clk, chat, bob))
+	clk.Advance(lobbyMax)
+	page = waitPosts(t, c, "0", 2)
+	if len(page.Ops) != 2 || page.Ops[0].Text != notEnough || page.Ops[1].Op != "unwatch" {
+		t.Fatalf("called off with one %+v", page.Ops)
+	}
+}
+
+// The toggle is the starter's: it flips between what the lobby opened
+// with and double that; the game that starts uses it, its extra
+// questions written in the background. A t2 press, an older lobby's
+// Answer timer, changes nothing but the row, which loses it.
+func TestToggles(t *testing.T) {
+	clk, c, model, release := buttonBegin(t, true)
+	model.add(asJSON(capital, peak, planet), asJSON(landing, element, gold))
+	c.quiz("space 3 20s", from(clk, chat, alice)) // its questions wait for release
+	id := quizID(t, c, chat)
+	for _, data := range []string{"t1:" + id, "t2:" + id} {
+		if got := c.press(data, from(clk, chat, bob)); got != onlyStarter {
+			t.Errorf("bob's %s %q", data, got)
+		}
+	}
+	if p := c.outbox("0"); len(p.Ops) != 0 {
+		t.Errorf("ops from refused presses: %+v", p.Ops)
+	}
+	cursor := "0"
+	for _, step := range []struct{ data, popup, label, text string }{
+		{"t1:", "Rounds: 6", "Rounds: 6", "🧠 **Quiz: space** · 6 questions, 20s each.\n👋 **Press ✅ to join**"},
+		{"t2:", "Answer timer: 20s", "Rounds: 6", ""},
+		{"t1:", "Rounds: 3", "Rounds: 3", "🧠 **Quiz: space** · 3 questions, 20s each.\n👋 **Press ✅ to join**"},
+		{"t1:", "Rounds: 6", "Rounds: 6", "🧠 **Quiz: space** · 6 questions, 20s each.\n👋 **Press ✅ to join**"},
+	} {
+		if got := c.press(step.data+id, from(clk, chat, alice)); got != step.popup {
+			t.Errorf("%s: %q, want %q", step.data, got, step.popup)
+		}
+		p := waitOps(t, c, cursor, 1)
+		o := p.Ops[len(p.Ops)-1]
+		if o.Op != "buttons" || o.Chat != chat || o.Watch != id {
+			t.Fatalf("buttons op %+v", o)
+		}
+		cursor = p.Cursor
+		if l := labels(t, o.Buttons); !slices.Contains(l, step.label) || len(l) != 3 {
+			t.Errorf("after %s %q: %v", step.data, step.popup, l)
+		}
+		if step.text == "" && o.Text != "" || !strings.HasPrefix(o.Text, step.text) {
+			t.Errorf("after %s %q: text %q, want it to begin %q", step.data, step.popup, o.Text, step.text)
+		}
+		c.s.mu.Lock()
+		if q := c.s.quizzes[chat]; step.text != "" && o.Text != introText(q) {
+			t.Errorf("after %s: text %q, not the intro %q", step.data, o.Text, introText(q))
+		}
+		c.s.mu.Unlock()
+	}
+	release()
+	waitPrepared(t, c, chat)
+	sent := model.sent()
+	if len(sent) != 2 || !strings.HasPrefix(sent[1].Messages[0].Content.Text, "Write 3 questions on this topic: \"space\"\n") {
+		t.Fatalf("requests %+v", sent)
+	}
+	c.press("ready:"+id, from(clk, chat, bob))
+	if got := c.press("start:"+id, from(clk, chat, alice)); got != starting {
+		t.Fatalf("the start %q", got)
+	}
+	page := waitPosts(t, c, "0", 1)
+	if len(page.Ops) != 1 || !strings.HasPrefix(page.Ops[0].Text, "**Question 1 of 6** · easy · 20s\n") {
+		t.Fatalf("question 1 %+v", page.Ops)
+	}
+	c.s.mu.Lock()
+	if q := c.s.quizzes[chat]; len(q.Questions) != 6 || q.Time != 20*time.Second || !q.Deadline.Equal(clk.Now().Add(20*time.Second)) {
+		t.Errorf("quiz %+v", q)
+	}
+	c.s.mu.Unlock()
+}
+
+// A toggle back while more questions are being written stops writing
+// them, and the game plays as many as it opened with.
+func TestToggleBack(t *testing.T) {
+	clk, c, model, release := buttonBegin(t, true)
+	model.add(asJSON(capital, peak, planet))
+	release()
+	c.quiz("3 20s", from(clk, chat, alice))
+	waitPrepared(t, c, chat)
+	id := quizID(t, c, chat)
+	model.mu.Lock()
+	model.hang = true
+	model.mu.Unlock()
+	if got := c.press("t1:"+id, from(clk, chat, alice)); got != "Rounds: 6" {
+		t.Fatalf("t1 %q", got)
+	}
+	waitFor(t, "the top-up's request", func() bool { return len(model.sent()) == 2 })
+	if !preparing(c, chat) {
+		t.Fatal("not writing more")
+	}
+	if got := c.press("t1:"+id, from(clk, chat, alice)); got != "Rounds: 3" {
+		t.Fatalf("t1 back %q", got)
+	}
+	if preparing(c, chat) {
+		t.Fatal("still writing more")
+	}
+	c.press("ready:"+id, from(clk, chat, bob))
+	if got := c.press("start:"+id, from(clk, chat, alice)); got != starting {
+		t.Fatalf("the start %q", got)
+	}
+	page := waitPosts(t, c, "0", 1)
+	if !strings.HasPrefix(page.Ops[0].Text, "**Question 1 of 3** · easy · 20s\n") {
+		t.Fatalf("question 1 %+v", page.Ops)
+	}
+}
+
+// A top-up that fails plays the questions written, and the lobby goes
+// back to showing that number.
+func TestTopUpFails(t *testing.T) {
+	clk, c, model, release := buttonBegin(t, true)
+	model.add(asJSON(capital, peak, planet))
+	release()
+	c.quiz("3 20s", from(clk, chat, alice))
+	waitPrepared(t, c, chat)
+	id := quizID(t, c, chat)
+	model.mu.Lock()
+	model.refuse = true
+	model.mu.Unlock()
+	cursor := c.outbox("0").Cursor
+	if got := c.press("t1:"+id, from(clk, chat, alice)); got != "Rounds: 6" {
+		t.Fatalf("t1 %q", got)
+	}
+	waitFor(t, "the top-up's request", func() bool { return len(model.sent()) == 2 })
+	waitPrepared(t, c, chat)
+	p := waitOps(t, c, cursor, 2)
+	o := p.Ops[len(p.Ops)-1]
+	if o.Op != "buttons" || !strings.HasPrefix(o.Text, "🧠 **Quiz** · 3 questions, 20s each.\n") {
+		t.Fatalf("after the failed top-up %+v", o)
+	}
+	if l := labels(t, o.Buttons); !slices.Contains(l, "Rounds: 3") {
+		t.Errorf("after the failed top-up %v", l)
+	}
+	c.press("ready:"+id, from(clk, chat, bob))
+	if got := c.press("start:"+id, from(clk, chat, alice)); got != starting {
+		t.Fatalf("the start %q", got)
+	}
+	page := waitPosts(t, c, "0", 1)
+	if !strings.HasPrefix(page.Ops[0].Text, "**Question 1 of 3** · easy · 20s\n") {
+		t.Fatalf("question 1 %+v", page.Ops)
+	}
+}
+
+// A restart while a ready lobby waits for a top-up starts it with the
+// questions written, even once CallOff has passed.
+func TestRestartWhileToppingUp(t *testing.T) {
+	clk := &fakeClock{now: time.Date(2026, 11, 20, 14, 0, 0, 0, time.UTC)}
+	dir := t.TempDir()
+	var logs syncBuffer
+	model := &fakeModel{}
+	model.add(asJSON(capital, peak, planet))
+	c := connect(t, testServer(t, dir, clk, &logs), model)
+	c.initializeCaps(true, true, true, true)
+	c.quiz("3 20s", from(clk, chat, alice))
+	waitPrepared(t, c, chat)
+	id := quizID(t, c, chat)
+	c.press("ready:"+id, from(clk, chat, bob))
+	model.mu.Lock()
+	model.hang = true
+	model.mu.Unlock()
+	if got := c.press("t1:"+id, from(clk, chat, alice)); got != "Rounds: 6" {
+		t.Fatalf("t1 %q", got)
+	}
+	waitFor(t, "the top-up's request", func() bool { return len(model.sent()) == 2 })
+	if got := c.press("start:"+id, from(clk, chat, alice)); got != whenWritten {
+		t.Fatalf("the start %q", got)
+	}
+	cursor := c.outbox("0").Cursor
+	c.close()
+
+	clk = &fakeClock{now: clk.Now().Add(lobbyMax + time.Minute)}
+	c = connect(t, testServer(t, dir, clk, &logs), nil)
+	c.initializeCaps(false, true, true, true)
+	clk.Advance(0)
+	page := waitPosts(t, c, cursor, 1)
+	if !strings.HasPrefix(page.Ops[len(page.Ops)-1].Text, "**Question 1 of 3**") {
+		t.Fatalf("after a restart %+v", page.Ops)
+	}
+	for _, o := range c.outbox(cursor).Ops {
+		if o.Op == "unwatch" || o.Text == notStarted {
+			t.Errorf("after a restart %+v", o)
+		}
+	}
+	c.close()
+
+	// Down past the end of its watch, it can't start: it is called off.
+	dir = t.TempDir()
+	model = &fakeModel{}
+	model.add(asJSON(capital, peak, planet))
+	c = connect(t, testServer(t, dir, clk, &logs), model)
+	c.initializeCaps(true, true, true, true)
+	c.quiz("3 20s", from(clk, chat, alice))
+	waitPrepared(t, c, chat)
+	id = quizID(t, c, chat)
+	c.press("ready:"+id, from(clk, chat, bob))
+	model.mu.Lock()
+	model.hang = true
+	model.mu.Unlock()
+	c.press("t1:"+id, from(clk, chat, alice))
+	waitFor(t, "the top-up's request", func() bool { return len(model.sent()) == 2 })
+	c.press("start:"+id, from(clk, chat, alice))
+	cursor = c.outbox("0").Cursor
+	c.close()
+
+	clk = &fakeClock{now: clk.Now().Add(time.Hour)}
+	c = connect(t, testServer(t, dir, clk, &logs), nil)
+	c.initializeCaps(false, true, true, true)
+	page = waitOps(t, c, cursor, 2)
+	if n := len(page.Ops); page.Ops[n-2].Text != restarted || page.Ops[n-1].Op != "unwatch" || strings.Contains(page.Ops[n-3].Text, "Question 1") {
+		t.Fatalf("after a long restart %+v", page.Ops)
+	}
+	c.s.mu.Lock()
+	if q := c.s.quizzes[chat]; q != nil {
+		t.Errorf("still open %+v", q)
+	}
+	c.s.mu.Unlock()
+}
+
+// A toggle doubles up to the game's limit; one opened at the limit stays
+// there, saying so. The defaults come from the settings.
+func TestToggleCaps(t *testing.T) {
+	clk, c, _, _ := buttonBegin(t, true) // the questions are still being written throughout
+	c.quiz("8 1m10s", from(clk, chat, alice))
+	id := quizID(t, c, chat)
+	if got := c.press("t1:"+id, from(clk, chat, alice)); got != "Rounds: 10" {
+		t.Errorf("t1 %q", got)
+	}
+	c.quiz("end", from(clk, chat, alice))
+
+	r := c.quiz("10 2m", from(clk, "c_max", alice))
+	maxID := quizID(t, c, "c_max")
+	if l := labels(t, r.Meta.Buttons); !slices.Equal(l, []string{"✅ 0", "Rounds: 10", "✖️"}) {
+		t.Errorf("at the limits %v", l)
+	}
+	before := len(c.outbox("0").Ops)
+	if got := c.press("t1:"+maxID, from(clk, "c_max", alice)); got != atMost {
+		t.Errorf("t1 at the limit %q", got)
+	}
+	if after := len(c.outbox("0").Ops); after != before {
+		t.Errorf("ops from a toggle at the limit: %d, want %d", after, before)
+	}
+	c.quiz("end", from(clk, "c_max", alice))
+
+	r = c.quiz("", from(clk, "c_default", alice))
+	defID := quizID(t, c, "c_default")
+	if l := labels(t, r.Meta.Buttons); !slices.Equal(l, []string{"✅ 0", "Rounds: 5", "✖️"}) {
+		t.Errorf("the defaults %v", l)
+	}
+	if got := c.press("t1:"+defID, from(clk, "c_default", alice)); got != "Rounds: 10" {
+		t.Errorf("the default doubled %q", got)
+	}
+	c.quiz("end", from(clk, "c_default", alice))
+}
+
+// ▶️ (Start) while the questions are being written waits for them.
+func TestPressStartWhilePreparing(t *testing.T) {
+	clk, c, model, release := buttonBegin(t, true)
+	model.add(asJSON(capital, peak, planet))
+	c.quiz("3 20s", from(clk, chat, alice))
+	id := quizID(t, c, chat)
+	c.react(false, from(clk, chat, bob))
+	if got := c.press("start:"+id, from(clk, chat, alice)); got != whenWritten {
+		t.Errorf("the start %q", got)
+	}
+	page := waitPosts(t, c, "0", 1)
+	if len(page.Ops) != 1 || page.Ops[0].Text != stillWriting {
+		t.Fatalf("still writing %+v", page)
+	}
+	if got := c.press("start:"+id, from(clk, chat, alice)); got != whenWritten {
+		t.Errorf("a second start %q", got)
+	}
+	if got := c.press("t1:"+id, from(clk, chat, alice)); got != whenWritten {
+		t.Errorf("a toggle once started %q", got)
+	}
+	release()
+	page = waitPosts(t, c, page.Cursor, 1)
+	if len(page.Ops) != 1 || !strings.HasPrefix(page.Ops[0].Text, "**Question 1 of 3**") {
+		t.Fatalf("question 1 %+v", page)
+	}
+}
+
+// /quiz start is the button typed, under the same rules; without buttons,
+// the countdown and its texts are as they were.
+func TestTypedStart(t *testing.T) {
+	clk, c, model, release := buttonBegin(t, false)
+	model.add(asJSON(capital, peak, planet))
+	release()
+	if got := words(c.quiz("start", from(clk, chat, alice))); got != noQuiz {
+		t.Errorf("/quiz start with no quiz %q", got)
+	}
+	c.quiz("3 20s", from(clk, chat, alice))
+	waitPrepared(t, c, chat)
+	if got := words(c.quiz("start", from(clk, chat, bob))); got != onlyStarter {
+		t.Errorf("bob's /quiz start %q", got)
+	}
+	if got := words(c.quiz("Start", from(clk, chat, alice))); got != needPlayers {
+		t.Errorf("/quiz start alone %q", got)
+	}
+	c.react(false, from(clk, chat, bob))
+	if got := words(c.quiz("start", from(clk, chat, alice))); got != starting {
+		t.Errorf("/quiz start %q", got)
+	}
+	page := waitOps(t, c, "0", 1)
+	if len(page.Ops) != 1 || !strings.HasPrefix(page.Ops[0].Text, "**Question 1 of 3**") {
+		t.Fatalf("question 1 %+v", page)
+	}
+	if got := words(c.quiz("start", from(clk, chat, alice))); got != alreadyOn {
+		t.Errorf("/quiz start once on %q", got)
+	}
+	if got := words(c.quiz("wait", from(clk, chat, alice))); got != alreadyOn {
+		t.Errorf("/quiz wait once on %q", got)
+	}
+}
+
+// ✖️ (Cancel) is the starter's alone, and calls the lobby off as /quiz end
+// does, saying so in the chat.
+func TestPressCancel(t *testing.T) {
+	clk, c, model, release := buttonBegin(t, true)
+	model.add(asJSON(capital, peak, planet))
+	release()
+	c.quiz("3 20s", from(clk, chat, alice))
+	waitPrepared(t, c, chat)
+	id := quizID(t, c, chat)
+	c.react(false, from(clk, chat, alice))
+	c.react(false, from(clk, chat, bob))
+	cursor := c.outbox("0").Cursor
+	if got := c.press("cancel:"+id, from(clk, chat, bob)); got != onlyStarter {
+		t.Errorf("bob's cancel %q", got)
+	}
+	if got := c.press("cancel:"+id, from(clk, chat, alice)); got != cancelled {
+		t.Errorf("the cancel %q", got)
+	}
+	page := c.outbox(cursor)
+	if len(page.Ops) != 3 || page.Ops[0].Op != "buttons" || page.Ops[0].Watch != id ||
+		!reflect.DeepEqual(page.Ops[0].Buttons, [][]addon.Button{{{Label: "✖️", Data: "cancel:" + id, Style: addon.ButtonDanger}}}) ||
+		page.Ops[1].Text != "The quiz is off." || page.Ops[2].Op != "unwatch" || page.Ops[2].Watch != id {
+		t.Fatalf("cancel %+v", page)
+	}
+	clk.Advance(lobbyMax)
+	if p := c.outbox(page.Cursor); len(p.Ops) != 0 {
+		t.Errorf("ops after the cancel: %+v", p)
+	}
+	for _, data := range []string{"start:" + id, "cancel:" + id, "t1:" + id, "wait:" + id} {
+		if got := c.press(data, from(clk, chat, alice)); got != quizOver {
+			t.Errorf("%s after the cancel: %q", data, got)
+		}
+	}
+}
+
+// Without buttons, /quiz wait puts the start off 30s a time, for later
+// countdowns too, but never past CallOff; the extra wait outlasts a
+// restart.
+func TestTypedWait(t *testing.T) {
+	clk, c, model, release := buttonBegin(t, false)
+	model.add(asJSON(capital, peak, planet))
+	release()
+	began := clk.Now()
+	c.quiz("3 20s", from(clk, chat, alice))
+	waitPrepared(t, c, chat)
+	wait := func(user string) string { return words(c.quiz("wait", from(clk, chat, user))) }
+	if got := wait(bob); got != onlyStarter {
+		t.Errorf("bob's /quiz wait %q", got)
+	}
+	c.react(false, from(clk, chat, alice))
+	c.react(false, from(clk, chat, bob))
+	if got := wait(alice); got != later {
+		t.Errorf("the wait %q", got)
+	}
+	if got := wait(alice); got != later {
+		t.Errorf("/quiz wait %q", got)
+	}
+	if at := startsAt(c, chat); !at.Equal(clk.Now().Add(3 * lobbyWait)) {
+		t.Errorf("starts at %s, want 90s on", at)
+	}
+	clk.Advance(80 * time.Second)
+	if p := c.outbox("0"); len(p.Ops) != 0 {
+		t.Fatalf("started before its extra wait: %+v", p)
+	}
+	c.react(false, from(clk, chat, "u_carol")) // a later countdown keeps the extra minute
+	if at := startsAt(c, chat); !at.Equal(clk.Now().Add(3 * lobbyWait)) {
+		t.Errorf("after a join, starts at %s, want 90s on", at)
+	}
+	// The extra wait is saved with the lobby.
+	dir := c.s.cfg.StateDir
+	c.close()
+	clk = &fakeClock{now: clk.Now()}
+	c = connect(t, testServer(t, dir, clk, &syncBuffer{}), nil)
+	c.initializeCaps(false, true, true, false)
+	if at := startsAt(c, chat); !at.Equal(clk.Now().Add(3 * lobbyWait)) {
+		t.Errorf("after a restart, starts at %s, want 90s on", at)
+	}
+	// Up to CallOff, and no further.
+	got := ""
+	for i := 0; i < 40 && got != noLater; i++ {
+		got = wait(alice)
+	}
+	if got != noLater {
+		t.Fatalf("no cap: %q", got)
+	}
+	callOff := began.Add(lobbyMax)
+	if at := startsAt(c, chat); !at.Equal(callOff) {
+		t.Errorf("capped at %s, want %s", at, callOff)
+	}
+	if got := wait(alice); got != noLater {
+		t.Errorf("a wait at the cap %q", got)
+	}
+	c.react(false, from(clk, chat, "u_dave")) // a join at the cap starts it at CallOff all the same
+	clk.Advance(callOff.Sub(clk.Now()) - time.Second)
+	if p := c.outbox("0"); len(p.Ops) != 0 {
+		t.Fatalf("started before CallOff: %+v", p)
+	}
+	clk.Advance(time.Second)
+	page := waitOps(t, c, "0", 1)
+	if len(page.Ops) != 1 || !strings.HasPrefix(page.Ops[0].Text, "**Question 1 of 3**") {
+		t.Fatalf("question 1 at CallOff %+v", page)
+	}
+}
+
+// A start and the countdown's end together, without buttons, start the
+// quiz once.
+func TestPressRacesTimer(t *testing.T) {
+	clk, c, model, release := buttonBegin(t, false)
+	release()
+	for i := range 5 {
+		room := fmt.Sprintf("c_race%d", i)
+		model.add(asJSON(capital, peak, planet))
+		c.quiz("3 20s", from(clk, room, alice))
+		waitPrepared(t, c, room)
+		id := quizID(t, c, room)
+		c.react(false, from(clk, room, alice))
+		c.react(false, from(clk, room, bob))
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			clk.Advance(lobbyWait)
+		}()
+		if got := c.press("start:"+id, from(clk, room, alice)); got != starting && got != alreadyOn {
+			t.Errorf("the press %q", got)
+		}
+		wg.Wait()
+		c.s.mu.Lock()
+		asked := 0
+		for _, op := range c.s.srv.Outbox() {
+			if op.Op.Chat == room && strings.HasPrefix(op.Op.Text, "**Question 1 of 3**") {
+				asked++
+			}
+		}
+		c.s.mu.Unlock()
+		if asked != 1 {
+			t.Errorf("question 1 asked %d times", asked)
+		}
+		c.quiz("end", from(clk, room, alice))
+	}
+}
+
+// ✅ (Ready) racing the starter's ▶️ (Start) starts the quiz once, and a join
+// it makes before the start is a player.
+func TestPressReadyRaces(t *testing.T) {
+	clk, c, model, release := buttonBegin(t, true)
+	release()
+	asked := func(room string) int {
+		c.s.mu.Lock()
+		defer c.s.mu.Unlock()
+		n := 0
+		for _, op := range c.s.srv.Outbox() {
+			if op.Op.Chat == room && strings.HasPrefix(op.Op.Text, "**Question 1 of 3**") {
+				n++
+			}
+		}
+		return n
+	}
+	for i := range 10 {
+		room := fmt.Sprintf("c_ready%d", i)
+		model.add(asJSON(capital, peak, planet))
+		c.quiz("3 20s", from(clk, room, alice))
+		waitPrepared(t, c, room)
+		id := quizID(t, c, room)
+		c.press("ready:"+id, from(clk, room, alice))
+		c.press("ready:"+id, from(clk, room, bob))
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c.s.press(&addon.Context{Chat: room, Sender: alice, Group: true}, "start:"+id)
+		}()
+		got := c.press("ready:"+id, from(clk, room, "u_carol"))
+		wg.Wait()
+		c.s.mu.Lock()
+		q := c.s.quizzes[room]
+		lobby, carol := q.Lobby, slices.Contains(q.Players, "u_carol")
+		c.s.mu.Unlock()
+		switch got {
+		case "You're in: 3 ready.":
+			if !lobby && !carol {
+				t.Errorf("carol joined, but isn't playing")
+			}
+		case alreadyOn:
+			if carol {
+				t.Errorf("carol playing, but told it had started")
+			}
+		default:
+			t.Errorf("carol's ready %q", got)
+		}
+		if lobby {
+			t.Errorf("still a lobby after the start")
+		}
+		if n := asked(room); n != 1 {
+			t.Errorf("question 1 asked %d times", n)
+		}
+		c.quiz("end", from(clk, room, alice))
+		for len(c.notes) > 0 { // the outbox's notices: not this test's
+			<-c.notes
+		}
+	}
+}
+
+// On a bot on two networks whose Telegram shows buttons, a Signal group's
+// lobby is one for reactions: its chat shows none.
+func TestNoButtonsChat(t *testing.T) {
+	clk, c, _, _ := buttonBegin(t, true)
+	ctx := from(clk, chat, alice)
+	ctx.Network, ctx.Buttons = "signal", false
+	r := c.quiz("", ctx)
+	if r.Meta == nil || r.Meta.Buttons != nil || r.Meta.OnPress != "" || !r.Meta.Watch.Reactions || !strings.Contains(words(r), "React to this message") {
+		t.Fatalf("a Signal lobby: %q, %+v", words(r), r.Meta)
 	}
 }
