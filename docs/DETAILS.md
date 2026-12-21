@@ -301,7 +301,7 @@ anything else of who sent them goes with them.
   tell the model what not to ask again;
 - outbox ops the bot hasn't read yet, for at most an hour.
 
-`$QUIZ_STATE_DIR/quiz.log` (moved to `quiz.log.1` past 4 MiB at start)
+Signalbot’s log (the addon writes no separate log file)
 records quizzes started, lobbies opened, questions written, quizzes begun
 after a lobby, called off and ended, with
 the number of questions, sampling rounds, rejected questions and repeats,

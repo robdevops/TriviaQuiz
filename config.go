@@ -16,7 +16,7 @@ import (
 // config is the quiz's settings, every one from a QUIZ_ variable, the only
 // ones signalbot passes an addon called quiz.
 type config struct {
-	StateDir   string        // QUIZ_STATE_DIR: where quiz.json and the log are kept
+	StateDir   string        // QUIZ_STATE_DIR: where quiz.json are kept
 	Questions  int           // QUIZ_QUESTIONS: a quiz's default number of questions
 	Time       time.Duration // QUIZ_TIME: the default time for each question
 	Language   string        // QUIZ_LANGUAGE: what the questions and answers are written in
