@@ -258,7 +258,7 @@ func (c *client) read(r io.Reader) {
 			c.cancelled = append(c.cancelled, p.RequestID)
 			c.mu.Unlock()
 		case m.Method != "" && len(m.ID) == 0:
-			c.notes <- m.Method
+			c.notify(m.Method)
 		case m.Method == "sampling/createMessage" && len(m.ID) > 0:
 			var req sampleRequest
 			if err := json.Unmarshal(m.Params, &req); err != nil {
@@ -278,6 +278,24 @@ func (c *client) read(r io.Reader) {
 			}
 		default:
 			c.t.Errorf("stdout has a message that is neither a request, a response nor a notification: %.200s", line)
+		}
+	}
+}
+
+// notify queues a notification for note without ever blocking the reader:
+// a test that never takes its notifications must not stall the server's
+// writes, and so every response after them. When the queue is full the
+// oldest is dropped; a test waiting for one takes them as they come.
+func (c *client) notify(method string) {
+	for {
+		select {
+		case c.notes <- method:
+			return
+		default:
+		}
+		select {
+		case <-c.notes:
+		default:
 		}
 	}
 }
