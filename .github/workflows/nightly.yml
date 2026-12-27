@@ -48,7 +48,7 @@ jobs:
         run: |
           mkdir dist
           for arch in amd64 arm64; do
-            dir="$BIN-linux-$arch"
+            dir="$BIN-addon-linux-$arch" # the name signalbot's installer looks for
             mkdir "$dir"
             GOOS=linux GOARCH=$arch go build -trimpath -ldflags "-s -w" -o "$dir/$BIN" .
             for f in $FILES; do mkdir -p "$dir/$(dirname "$f")"; cp "$f" "$dir/$f"; done

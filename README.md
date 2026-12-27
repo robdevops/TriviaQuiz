@@ -95,10 +95,10 @@ Or by hand:
    Linux amd64 and arm64):
 
    ```
-   curl -fsSLO https://github.com/robdevops/TriviaQuiz/releases/download/nightly/quiz-linux-amd64.tar.gz
+   curl -fsSLO https://github.com/robdevops/TriviaQuiz/releases/download/nightly/quiz-addon-linux-amd64.tar.gz
    curl -fsSLO https://github.com/robdevops/TriviaQuiz/releases/download/nightly/SHA256SUMS
    sha256sum -c --ignore-missing SHA256SUMS
-   tar -xzf quiz-linux-amd64.tar.gz && sudo install -D -m 755 quiz-linux-amd64/quiz /opt/signalbot-addons/quiz
+   tar -xzf quiz-addon-linux-amd64.tar.gz && sudo install -D -m 755 quiz-addon-linux-amd64/quiz /opt/signalbot-addons/quiz
    ```
 
 2. **Add it to the MCP servers file** (`MCP_CONFIG`). It must be called
